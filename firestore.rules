@@ -1,0 +1,113 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Architecture (Authenticated Firebase Auth Google Sign-In):
+// - All writes are performed exclusively by the stateless NestJS
+//   backend on Cloud Run using the server `@google-cloud/firestore`
+//   SDK (which uses IAM credentials and bypasses these client rules).
+// - Signed-in (non-guest) users sign in directly with Firebase Auth
+//   Google Sign-In (`signInWithPopup` on web / `GoogleAuth` +
+//   `signInWithCredential` on Capacitor), and exchange their Firebase
+//   ID token at `POST /api/auth/google` (verified by `firebase-admin`
+//   on Cloud Run) to obtain a backend JWT.
+// - Guests and unauthenticated users do NOT sign in to Firebase Auth
+//   (`request.auth == null`) and have zero client-side Firestore access.
+// - Authenticated clients ONLY read live public room state via
+//   Firestore `onSnapshot` listeners on `rooms/{roomId}` (single-doc
+//   `get` by room ID, or bounded `list` of `'waiting'` rooms capped at
+//   50 results).
+//
+// Collection: players
+// Document ID: {uid}
+// Access: Server-only (no client read or write)
+// Fields:
+//   - uid: string (required, immutable) - Player identifier
+//   - displayName: string (required) - Public display name
+//   - stats: map (required) - Per-length { wins: number, totalGuesses: number }
+//   - totalWins: number (required) - Aggregate solo + multiplayer wins
+//   - roomWins: number (required) - Multiplayer room wins
+//   - joinLeaderboard: bool (required) - Leaderboard opt-in flag
+//   - currentRoomId: string | null (optional) - Active room membership tracking
+//
+// Collection: rooms
+// Document ID: {roomId}
+// Access: Authenticated client read only (`get` by ID for any status;
+//         `list` restricted to `status == 'waiting'` with `limit <= 50`).
+//         No client writes.
+// Fields (non-sensitive game state ONLY; MUST NEVER contain PII or targetNumber):
+//   - id: string (required, immutable) - Room document ID
+//   - name: string (required) - Room display name
+//   - creatorId: string (required, immutable) - Creator UID
+//   - creatorName: string (required) - Creator display name
+//   - status: string (required, enum: 'waiting' | 'playing' | 'finished')
+//   - players: list<map> (required) - Array of { uid: string, displayName: string, lastSeen: number }
+//   - gameState: map (optional) - Active/finished game state:
+//       { length, currentTurnPlayerId, turnOrder, turnStartedAt, turnExpiresAt, history, winnerId?, winnerName? }
+//   - createdAt: number (required, immutable) - Creation timestamp (epoch ms)
+//   - updatedAt: number (required) - Last update timestamp (epoch ms)
+//
+// Subcollection: rooms/{roomId}/private
+// Document ID: {docId} (e.g., 'secret')
+// Access: Server-only (no client read or write)
+// Fields:
+//   - targetNumber: string (required) - Secret target number for the active game
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is signed in to Firebase Auth via Google Sign-In
+    // (non-guest users only).
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Server-only player profiles and statistics.
+    // All reads and writes go through the authenticated NestJS API.
+    match /players/{uid} {
+      allow read, write: if false;
+    }
+
+    // Room state for live lobby and active room `onSnapshot` listeners.
+    // Contains only non-sensitive room metadata, display names, turn order,
+    // and guess history — never the secret target number or PII.
+    // All mutations are performed exclusively by the NestJS backend.
+    match /rooms/{roomId} {
+      // Only signed-in users can read/subscribe to a room document by ID
+      // across 'waiting', 'playing', and 'finished' states.
+      allow get: if isAuthenticated();
+
+      // Only signed-in users can query the lobby, strictly restricted to
+      // 'waiting' rooms and capped at 50 results per query.
+      allow list: if isAuthenticated()
+                  && resource.data.status == 'waiting'
+                  && request.query.limit <= 50;
+
+      // All room writes are strictly server-only.
+      allow write: if false;
+
+      // Server-only secret game state (e.g., rooms/{roomId}/private/secret
+      // holding `targetNumber`). Explicitly denied to all clients.
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Default catch-all deny for all other collections and subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

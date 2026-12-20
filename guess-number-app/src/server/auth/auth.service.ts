@@ -1,49 +1,54 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { OAuth2Client } from 'google-auth-library';
-import { RedisService } from '../redis/redis.service';
 import { nanoid } from 'nanoid';
+import { FirestoreService } from '../firestore/firestore.service';
+import { FirebaseAuthAdminService } from './firebase-auth-admin.service';
 import { LoginResponse } from '../../common/types/auth';
+
+const DEFAULT_STATS = () => ({
+  3: { wins: 0, totalGuesses: 0 },
+  4: { wins: 0, totalGuesses: 0 },
+  5: { wins: 0, totalGuesses: 0 },
+});
 
 @Injectable()
 export class AuthService {
-  private googleClient: OAuth2Client;
-
   constructor(
     private jwt: JwtService,
-    private redis: RedisService,
-  ) {
-    this.googleClient = new OAuth2Client(process.env['GOOGLE_CLIENT_ID']);
-  }
+    private firestore: FirestoreService,
+    private firebaseAuthAdmin: FirebaseAuthAdminService,
+  ) {}
 
   async loginWithGoogle(idToken: string): Promise<LoginResponse> {
-    const ticket = await this.googleClient.verifyIdToken({
-      idToken,
-      audience: process.env['GOOGLE_CLIENT_ID'],
-    });
-    const payload = ticket.getPayload();
-    if (!payload || !payload.sub) {
-      throw new Error('Invalid Google token');
+    const decoded = await this.firebaseAuthAdmin.verifyIdToken(idToken);
+    const provider = decoded.firebase?.sign_in_provider;
+    const googleIdentities = decoded.firebase?.identities?.['google.com'];
+    const googleSub = Array.isArray(googleIdentities) ? googleIdentities[0] : undefined;
+
+    if (provider !== 'google.com' || typeof googleSub !== 'string' || !googleSub) {
+      throw new UnauthorizedException('Invalid Google Firebase token');
     }
 
-    const uid = payload.sub;
+    const uid = googleSub;
+    const playerRef = this.firestore.collection('players').doc(uid);
+    const snap = await playerRef.get();
+    const isNewPlayer = !snap.exists;
 
-    // Create/update player in Redis
-    const playerKey = `player:${uid}`;
-    const exists = await this.redis.exists(playerKey);
-    const isNewPlayer = !exists;
     let displayName: string;
-    if (!exists) {
+    if (isNewPlayer) {
       displayName = `Player_${nanoid(5)}`;
-      await this.redis.hmset(playerKey, {
+      await playerRef.set({
+        uid,
         displayName,
-        totalWins: '0',
-        roomWins: '0',
-        joinLeaderboard: 'true',
-        stats: JSON.stringify({ 3: { wins: 0, totalGuesses: 0 }, 4: { wins: 0, totalGuesses: 0 }, 5: { wins: 0, totalGuesses: 0 } }),
+        totalWins: 0,
+        roomWins: 0,
+        joinLeaderboard: true,
+        stats: DEFAULT_STATS(),
+        currentRoomId: null,
       });
     } else {
-      displayName = await this.redis.hget(playerKey, 'displayName') || `Player_${nanoid(5)}`;
+      const data = snap.data();
+      displayName = data?.['displayName'] || `Player_${nanoid(5)}`;
     }
 
     const token = this.jwt.sign({ uid, displayName, isGuest: false });

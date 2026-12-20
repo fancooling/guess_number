@@ -1,4 +1,9 @@
 node_modules
 dist
+android
+ios
 .angular
+.git
 .env
+.env.*
+*.log

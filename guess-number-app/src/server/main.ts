@@ -1,15 +1,15 @@
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { IoAdapter } from '@nestjs/platform-socket.io';
+import { buildCorsOptions } from './cors.config';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
   app.setGlobalPrefix('api');
-  app.useWebSocketAdapter(new IoAdapter(app));
-  app.enableCors();
+  app.enableCors(buildCorsOptions(process.env['ALLOWED_ORIGINS']));
+  app.enableShutdownHooks();
 
-  const port = process.env['PORT'] || 3000;
-  await app.listen(port);
-  console.log(`Server running on port ${port}`);
+  const port = process.env['PORT'] || 8080;
+  await app.listen(port, '0.0.0.0');
+  console.log(`Server running on 0.0.0.0:${port}`);
 }
 bootstrap();

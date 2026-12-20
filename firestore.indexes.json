@@ -1,0 +1,19 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "players",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "joinLeaderboard",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "totalWins",
+          "order": "DESCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

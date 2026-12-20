@@ -11,5 +11,9 @@
   "include": [
     "src/**/*.spec.ts",
     "src/**/*.d.ts"
+  ],
+  "exclude": [
+    "src/server/**/*.spec.ts",
+    "src/common/**/*.spec.ts"
   ]
 }

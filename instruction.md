@@ -61,32 +61,40 @@
 *   代码清晰，易于维护
 *   游戏逻辑正确，符合上述规则
 *   游戏可以在浏览器和手机上运行
-*   游戏前端用Angular， typescript编写。后端用Node.js + NestJS + typescript
-*   在Angular基础上，包装成Android和IOS应用
-*   使用Redis数据库 + AOF
-*   使用Nginx作为reverse proxy
+*   游戏前端用Angular， typescript编写。后端用Node.js + NestJS + typescript（无状态 REST API）
+*   在Angular基础上，使用Capacitor包装成Android和iOS应用
+*   使用Cloud Firestore（Native Mode, `us-west1`）作为数据库，实时多人房间通过 Firestore `onSnapshot` 监听器 + 无状态 REST API 实现（无需 WebSocket 服务器）
+*   登录认证采用 Firebase Authentication（Google Sign-In）+ NestJS 签发 JWT
 
 # 发布
-*   使用Docker compose发布，创建三个容器：web app包括前端和后端，redis, Nginx。
-    *   redis用AOF保存数据。
-*   整个系统运行在Public VPS, 域名guessnumber.flamebots.org
+*   前端通过 Firebase Hosting 部署（静态 Angular SPA，`/api/**` 自动 rewrite 到后端）
+*   后端部署在 Google Cloud Run（服务名 `guessnumber-api`，按使用量计费，空闲自动缩容至 0 实例）
+*   DNS 由 Cloudflare 托管，主域名 `guessnumber.sparkservos.org`（旧域名 `guessnumber.flamebots.org` 重定向至 `guessnumber.sparkservos.org`）
 *   Android应用发布在Google Play上
-*   IOS应用发布在App Store上
+*   iOS应用发布在App Store上
 *   文件结构
     ~/code/guess_number/: 整个项目根目录
+    |- firebase.json: Firebase Hosting（rewrite/缓存头）、Auth、Firestore 及本地模拟器配置
+    |- .firebaserc: 默认 Firebase 项目配置
+    |- firestore.rules: Firestore 安全规则（客户端仅只读房间数据，所有写入均由后端完成）
+    |- firestore.indexes.json: Firestore 复合索引定义（如排行榜查询）
     |- guess-number-app/: Web app代码
     |  |- src/: 源代码
     |  |  |- app/: Angular代码
-    |  |  |- server/: Node.js代码
+    |  |  |- server/: Node.js + NestJS 后端代码
     |  |  |- common/: 共享typescript代码
-    |  |  |- android/: Android应用代码
-    |  |  |- ios/: IOS应用代码
-    |- deploy/: 部署文件   
-    |  |- docker-compose.yml, deploy.sh
-    |- config/: 各种需要的configuration文件，比如nginx.conf等
-    |- env/: 环境变量文件，
-    |  |- .prod.env: 部署环境变量，比如数据库端口，用户名，密码，需要的API key等
-    |  |- .dev.env: 开发环境变量
+    |  |- android/: Android应用代码（Capacitor）
+    |  |- ios/: iOS应用代码（Capacitor）
+    |  |- Dockerfile: Cloud Run 后端镜像构建文件
+    |- deploy/: 部署文件
+    |  |- deploy.sh: GCP Cloud Run 与 Firebase（Hosting / Firestore 规则与索引 / Auth）一键部署脚本
+    |- scripts/: 开发与构建脚本
+    |  |- start_dev.sh: 本地开发环境启动脚本（Auth + Firestore 模拟器 + NestJS + Angular）
+    |  |- test.sh: 单元测试运行脚本
+    |  |- build_android.sh: Capacitor Android 构建脚本
+    |- env/: 环境变量文件（已加入 .gitignore）
+    |  |- .prod.env: 生产构建环境变量（如 `FIREBASE_API_KEY`）
+    |  |- .dev.env: 本地开发环境变量
     |- README.md: 详细解释程序结构以及怎么部署
 
 有任何不确定的，问我。不要随便猜测。

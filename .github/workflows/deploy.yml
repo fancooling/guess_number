@@ -1,0 +1,194 @@
+name: Deploy to GCP & Firebase
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Deployment target'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - api
+          - hosting
+          - rules
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_rules: ${{ steps.changes.outputs.deploy_rules }}
+      deploy_api: ${{ steps.changes.outputs.deploy_api }}
+      deploy_hosting: ${{ steps.changes.outputs.deploy_hosting }}
+      deploy_any: ${{ steps.changes.outputs.deploy_any }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed targets
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TARGET: ${{ github.event.inputs.target }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          deploy_rules="false"
+          deploy_api="false"
+          deploy_hosting="false"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual workflow_dispatch triggered with target=${DISPATCH_TARGET}"
+            case "${DISPATCH_TARGET}" in
+              all)
+                deploy_rules="true"
+                deploy_api="true"
+                deploy_hosting="true"
+                ;;
+              rules)
+                deploy_rules="true"
+                ;;
+              api)
+                deploy_api="true"
+                ;;
+              hosting)
+                deploy_hosting="true"
+                ;;
+              *)
+                echo "Invalid target: ${DISPATCH_TARGET}" >&2
+                exit 1
+                ;;
+            esac
+          else
+            if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "Before SHA (${BEFORE_SHA}) unavailable; defaulting to full deploy."
+              deploy_rules="true"
+              deploy_api="true"
+              deploy_hosting="true"
+            else
+              CHANGED_FILES="$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")"
+              echo "Changed files between ${BEFORE_SHA}..${HEAD_SHA}:"
+              echo "${CHANGED_FILES}"
+
+              if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^firestore\.(rules|indexes\.json)$'; then
+                deploy_rules="true"
+              fi
+              if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^guess-number-app/(src/server/|src/common/|Dockerfile|\.dockerignore|\.gcloudignore|nest-cli\.json|tsconfig\.server\.json|tsconfig\.json|package\.json|package-lock\.json)|^deploy/deploy\.sh$'; then
+                deploy_api="true"
+              fi
+              if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^guess-number-app/(src/app/|src/common/|src/index\.html|src/main\.ts|src/styles\.css|public/|scripts/generate-env\.js|angular\.json|tailwind\.config\.js|tsconfig\.app\.json|tsconfig\.json|package\.json|package-lock\.json)|^firebase\.json$|^deploy/deploy\.sh$'; then
+                deploy_hosting="true"
+              fi
+            fi
+          fi
+
+          deploy_any="false"
+          if [[ "${deploy_rules}" == "true" || "${deploy_api}" == "true" || "${deploy_hosting}" == "true" ]]; then
+            deploy_any="true"
+          fi
+
+          echo "deploy_rules=${deploy_rules}" | tee -a "$GITHUB_OUTPUT"
+          echo "deploy_api=${deploy_api}" | tee -a "$GITHUB_OUTPUT"
+          echo "deploy_hosting=${deploy_hosting}" | tee -a "$GITHUB_OUTPUT"
+          echo "deploy_any=${deploy_any}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: guess-number-app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: guess-number-app
+        run: npm ci --legacy-peer-deps
+
+      - name: Run Jest server & common tests
+        working-directory: guess-number-app
+        run: npm run test:server
+
+      - name: Type-check NestJS server
+        working-directory: guess-number-app
+        run: npx tsc -p tsconfig.server.json --noEmit
+
+      - name: Type-check Angular app
+        working-directory: guess-number-app
+        run: node scripts/generate-env.js && npx tsc -p tsconfig.app.json --noEmit
+
+  deploy:
+    name: Deploy to Production
+    needs: test
+    if: needs.test.outputs.deploy_any == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: guess-number-app/package-lock.json
+
+      - name: Install dependencies for Angular hosting build
+        if: needs.test.outputs.deploy_hosting == 'true'
+        working-directory: guess-number-app
+        run: npm ci --legacy-peer-deps
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/684202897324/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: github-deploy@home-cloud-470623.iam.gserviceaccount.com
+
+      - name: Set up Cloud SDK
+        if: needs.test.outputs.deploy_api == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: home-cloud-470623
+
+      - name: Deploy Firestore rules & indexes
+        if: needs.test.outputs.deploy_rules == 'true'
+        run: ./deploy/deploy.sh --rules
+
+      - name: Deploy Cloud Run API
+        if: needs.test.outputs.deploy_api == 'true'
+        env:
+          ALLOWED_ORIGINS: ${{ vars.ALLOWED_ORIGINS }}
+        run: ./deploy/deploy.sh --api
+
+      - name: Deploy Firebase Hosting
+        if: needs.test.outputs.deploy_hosting == 'true'
+        env:
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+        run: ./deploy/deploy.sh --hosting
+
+      - name: Post-deploy live smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          HEALTH_BODY="$(curl -fsS --max-time 15 --retry 3 --retry-delay 3 --retry-all-errors https://guessnumber.sparkservos.org/api/health)"
+          echo "Health check: ${HEALTH_BODY}"
+          grep -Fq '"status":"ok"' <<< "${HEALTH_BODY}"
+          curl -fsSI https://guessnumber.sparkservos.org/ | grep -i "cache-control: no-cache"

@@ -1,91 +1,175 @@
+import { NotFoundException } from '@nestjs/common';
 import { PlayerService } from './player.service';
-import { RedisService } from '../redis/redis.service';
+import { FirestoreService } from '../firestore/firestore.service';
+import { RoomService } from '../room/room.service';
 
 describe('PlayerService', () => {
   let service: PlayerService;
-  let redis: jest.Mocked<RedisService>;
+  let firestore: jest.Mocked<FirestoreService>;
+  let roomService: jest.Mocked<RoomService>;
+  let mockDocRef: {
+    get: jest.Mock;
+    set: jest.Mock;
+    update: jest.Mock;
+    delete: jest.Mock;
+  };
+  let mockTx: {
+    get: jest.Mock;
+    set: jest.Mock;
+    update: jest.Mock;
+    delete: jest.Mock;
+  };
+  let mockQuery: {
+    where: jest.Mock;
+    orderBy: jest.Mock;
+    limit: jest.Mock;
+    get: jest.Mock;
+  };
 
   beforeEach(() => {
-    redis = {
-      exists: jest.fn(),
-      hget: jest.fn(),
-      hset: jest.fn(),
-      hmset: jest.fn(),
-      hgetall: jest.fn(),
-      hincrby: jest.fn(),
-      zadd: jest.fn(),
-      zrem: jest.fn(),
-      zrevrangeWithScores: jest.fn(),
+    mockDocRef = {
+      get: jest.fn(),
+      set: jest.fn().mockResolvedValue(undefined),
+      update: jest.fn().mockResolvedValue(undefined),
+      delete: jest.fn().mockResolvedValue(undefined),
+    };
+
+    mockTx = {
+      get: jest.fn(),
+      set: jest.fn(),
+      update: jest.fn(),
+      delete: jest.fn(),
+    };
+
+    mockQuery = {
+      where: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      get: jest.fn(),
+    };
+
+    firestore = {
+      collection: jest.fn().mockReturnValue({
+        doc: jest.fn().mockReturnValue(mockDocRef),
+        where: (...args: any[]) => {
+          mockQuery.where(...args);
+          return mockQuery;
+        },
+      }),
+      runTransaction: jest.fn().mockImplementation(async (fn) => fn(mockTx)),
     } as any;
-    service = new PlayerService(redis);
+
+    roomService = {
+      leaveRoom: jest
+        .fn()
+        .mockResolvedValue({ room: null, deleted: false, roomId: null }),
+    } as any;
+
+    service = new PlayerService(firestore, roomService);
   });
 
   describe('saveGameResult', () => {
     it('creates new player record if not exists', async () => {
-      redis.exists.mockResolvedValue(false);
+      mockTx.get.mockResolvedValue({ exists: false });
 
       await service.saveGameResult('uid1', 'Player1', 4, 5);
 
-      expect(redis.hmset).toHaveBeenCalledWith('player:uid1', expect.objectContaining({
-        displayName: 'Player1',
-        totalWins: '1',
-        roomWins: '0',
-      }));
-      expect(redis.zadd).toHaveBeenCalledWith('leaderboard', 1, 'uid1');
+      expect(mockTx.set).toHaveBeenCalledWith(
+        mockDocRef,
+        expect.objectContaining({
+          uid: 'uid1',
+          displayName: 'Player1',
+          totalWins: 1,
+          roomWins: 0,
+          joinLeaderboard: true,
+          currentRoomId: null,
+          stats: expect.objectContaining({
+            4: { wins: 1, totalGuesses: 5 },
+          }),
+        }),
+      );
     });
 
-    it('updates existing player stats', async () => {
-      redis.exists.mockResolvedValue(true);
-      redis.hget
-        .mockResolvedValueOnce('true') // joinLeaderboard
-        .mockResolvedValueOnce(JSON.stringify({
-          3: { wins: 0, totalGuesses: 0 },
-          4: { wins: 1, totalGuesses: 3 },
-          5: { wins: 0, totalGuesses: 0 },
-        })); // stats
+    it('updates existing player stats atomically', async () => {
+      mockTx.get.mockResolvedValue({
+        exists: true,
+        data: () => ({
+          displayName: 'Player1',
+          joinLeaderboard: true,
+          totalWins: 1,
+          roomWins: 0,
+          stats: {
+            3: { wins: 0, totalGuesses: 0 },
+            4: { wins: 1, totalGuesses: 3 },
+            5: { wins: 0, totalGuesses: 0 },
+          },
+        }),
+      });
 
       await service.saveGameResult('uid1', 'Player1', 4, 5);
 
-      expect(redis.hset).toHaveBeenCalledWith('player:uid1', 'totalWins', '2');
-      expect(redis.zadd).toHaveBeenCalledWith('leaderboard', 2, 'uid1');
+      expect(mockTx.update).toHaveBeenCalledWith(mockDocRef, {
+        stats: {
+          3: { wins: 0, totalGuesses: 0 },
+          4: { wins: 2, totalGuesses: 8 },
+          5: { wins: 0, totalGuesses: 0 },
+        },
+        totalWins: 2,
+        roomWins: 0,
+      });
     });
 
     it('increments roomWins when isRoomWin is true', async () => {
-      redis.exists.mockResolvedValue(false);
+      mockTx.get.mockResolvedValue({ exists: false });
 
       await service.saveGameResult('uid1', 'Player1', 4, 5, true);
 
-      expect(redis.hmset).toHaveBeenCalledWith('player:uid1', expect.objectContaining({
-        roomWins: '1',
-      }));
+      expect(mockTx.set).toHaveBeenCalledWith(
+        mockDocRef,
+        expect.objectContaining({
+          roomWins: 1,
+          totalWins: 1,
+        }),
+      );
     });
 
     it('skips saving if player opted out of leaderboard', async () => {
-      redis.exists.mockResolvedValue(true);
-      redis.hget.mockResolvedValueOnce('false'); // joinLeaderboard
+      mockTx.get.mockResolvedValue({
+        exists: true,
+        data: () => ({
+          displayName: 'Player1',
+          joinLeaderboard: false,
+          totalWins: 0,
+          roomWins: 0,
+          stats: {},
+        }),
+      });
 
       await service.saveGameResult('uid1', 'Player1', 4, 5);
 
-      expect(redis.hset).not.toHaveBeenCalled();
-      expect(redis.zadd).not.toHaveBeenCalled();
+      expect(mockTx.update).not.toHaveBeenCalled();
+      expect(mockTx.set).not.toHaveBeenCalled();
     });
   });
 
   describe('getPlayerStats', () => {
     it('returns null if player not found', async () => {
-      redis.hgetall.mockResolvedValue({});
+      mockDocRef.get.mockResolvedValue({ exists: false });
 
       const result = await service.getPlayerStats('uid1');
       expect(result).toBeNull();
     });
 
     it('returns player stats', async () => {
-      redis.hgetall.mockResolvedValue({
-        displayName: 'Player1',
-        totalWins: '5',
-        roomWins: '2',
-        joinLeaderboard: 'true',
-        stats: JSON.stringify({ 4: { wins: 5, totalGuesses: 20 } }),
+      mockDocRef.get.mockResolvedValue({
+        exists: true,
+        data: () => ({
+          displayName: 'Player1',
+          totalWins: 5,
+          roomWins: 2,
+          joinLeaderboard: true,
+          stats: { 4: { wins: 5, totalGuesses: 20 } },
+        }),
       });
 
       const result = await service.getPlayerStats('uid1');
@@ -100,11 +184,14 @@ describe('PlayerService', () => {
     });
 
     it('defaults joinLeaderboard to true when not set', async () => {
-      redis.hgetall.mockResolvedValue({
-        displayName: 'Player1',
-        totalWins: '0',
-        roomWins: '0',
-        stats: '{}',
+      mockDocRef.get.mockResolvedValue({
+        exists: true,
+        data: () => ({
+          displayName: 'Player1',
+          totalWins: 0,
+          roomWins: 0,
+          stats: {},
+        }),
       });
 
       const result = await service.getPlayerStats('uid1');
@@ -113,36 +200,116 @@ describe('PlayerService', () => {
   });
 
   describe('getLeaderboard', () => {
-    it('returns only players who opted into leaderboard', async () => {
-      redis.zrevrangeWithScores.mockResolvedValue([
-        { member: 'uid1', score: 10 },
-        { member: 'uid2', score: 5 },
-      ]);
-      redis.hgetall
-        .mockResolvedValueOnce({ displayName: 'P1', totalWins: '10', roomWins: '0', joinLeaderboard: 'true', stats: '{}' })
-        .mockResolvedValueOnce({ displayName: 'P2', totalWins: '5', roomWins: '0', joinLeaderboard: 'false', stats: '{}' });
+    it('queries opted-in players ordered by totalWins desc with limit 100', async () => {
+      mockQuery.get.mockResolvedValue({
+        docs: [
+          {
+            id: 'uid1',
+            data: () => ({
+              displayName: 'P1',
+              totalWins: 10,
+              roomWins: 3,
+              joinLeaderboard: true,
+              stats: { 4: { wins: 10, totalGuesses: 40 } },
+            }),
+          },
+          {
+            id: 'uid2',
+            data: () => ({
+              displayName: 'P2',
+              totalWins: 5,
+              roomWins: 1,
+              joinLeaderboard: true,
+              stats: {},
+            }),
+          },
+        ],
+      });
 
       const result = await service.getLeaderboard();
-      expect(result).toHaveLength(1);
-      expect(result[0].displayName).toBe('P1');
+
+      expect(mockQuery.where).toHaveBeenCalledWith('joinLeaderboard', '==', true);
+      expect(mockQuery.orderBy).toHaveBeenCalledWith('totalWins', 'desc');
+      expect(mockQuery.limit).toHaveBeenCalledWith(100);
+      expect(result).toHaveLength(2);
+      expect(result[0]).toEqual({
+        uid: 'uid1',
+        displayName: 'P1',
+        totalWins: 10,
+        roomWins: 3,
+        joinLeaderboard: true,
+        stats: { 4: { wins: 10, totalGuesses: 40 } },
+      });
     });
   });
 
   describe('updateProfile', () => {
-    it('updates display name and joinLeaderboard', async () => {
-      await service.updateProfile('uid1', { displayName: 'NewName', joinLeaderboard: true });
+    it('updates display name and joinLeaderboard when opted in', async () => {
+      mockTx.get.mockResolvedValue({ exists: true });
 
-      expect(redis.hset).toHaveBeenCalledWith('player:uid1', 'displayName', 'NewName');
-      expect(redis.hset).toHaveBeenCalledWith('player:uid1', 'joinLeaderboard', 'true');
-      expect(redis.zrem).not.toHaveBeenCalled();
+      await service.updateProfile('uid1', {
+        displayName: 'NewName',
+        joinLeaderboard: true,
+      });
+
+      expect(mockTx.update).toHaveBeenCalledWith(mockDocRef, {
+        displayName: 'NewName',
+        joinLeaderboard: true,
+      });
     });
 
-    it('clears stats and removes from leaderboard when opting out', async () => {
-      await service.updateProfile('uid1', { displayName: 'Player1', joinLeaderboard: false });
+    it('resets stats when opting out of leaderboard', async () => {
+      mockTx.get.mockResolvedValue({ exists: true });
 
-      expect(redis.zrem).toHaveBeenCalledWith('leaderboard', 'uid1');
-      expect(redis.hset).toHaveBeenCalledWith('player:uid1', 'totalWins', '0');
-      expect(redis.hset).toHaveBeenCalledWith('player:uid1', 'roomWins', '0');
+      await service.updateProfile('uid1', {
+        displayName: 'Player1',
+        joinLeaderboard: false,
+      });
+
+      expect(mockTx.update).toHaveBeenCalledWith(mockDocRef, {
+        displayName: 'Player1',
+        joinLeaderboard: false,
+        totalWins: 0,
+        roomWins: 0,
+        stats: {
+          3: { wins: 0, totalGuesses: 0 },
+          4: { wins: 0, totalGuesses: 0 },
+          5: { wins: 0, totalGuesses: 0 },
+        },
+      });
+    });
+
+    it('throws NotFoundException and does not create a skeleton doc when player does not exist', async () => {
+      mockTx.get.mockResolvedValue({ exists: false });
+
+      await expect(
+        service.updateProfile('deleted-uid', {
+          displayName: 'Ghost',
+          joinLeaderboard: true,
+        }),
+      ).rejects.toThrow(NotFoundException);
+
+      expect(mockTx.set).not.toHaveBeenCalled();
+      expect(mockTx.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('deleteAccount', () => {
+    it('leaves any active room before deleting the player document', async () => {
+      const order: string[] = [];
+      roomService.leaveRoom.mockImplementation(async () => {
+        order.push('leaveRoom');
+        return { room: null, deleted: false, roomId: 'room-1' };
+      });
+      mockDocRef.delete.mockImplementation(async () => {
+        order.push('deleteDoc');
+      });
+
+      await service.deleteAccount('uid1');
+
+      expect(roomService.leaveRoom).toHaveBeenCalledWith('uid1');
+      expect(mockDocRef.delete).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['leaveRoom', 'deleteDoc']);
     });
   });
 

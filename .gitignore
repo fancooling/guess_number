@@ -46,5 +46,9 @@ env/
 deploy/.env
 **/environments/
 
-# Redis snapshots
-*.rdb
+# Firebase CLI / Emulators
+.firebase/
+firestore-debug.log
+firebase-debug.log
+firebase-debug.*.log
+ui-debug.log

@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.server.json",
   "compilerOptions": {
-    "types": ["jest"]
-  }
+    "types": ["jest", "node"]
+  },
+  "exclude": []
 }

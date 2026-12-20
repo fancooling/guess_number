@@ -1,12 +1,11 @@
-import { Component, inject, signal, AfterViewChecked, ViewChild, ElementRef } from '@angular/core';
+import { Component, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { Capacitor } from '@capacitor/core';
 import { GameService } from './services/game.service';
 import { AuthService } from './services/auth.service';
 import { ApiService } from './services/api.service';
 import { AnalyticsService } from './services/analytics.service';
-import { RoomWsService } from './services/room-ws.service';
+import { RoomService } from './services/room.service';
 import { LeaderBoardComponent } from './components/leader-board/leader-board.component';
 import { PlayerStatsComponent } from './components/player-stats/player-stats.component';
 import { RoomListComponent } from './components/room-list/room-list.component';
@@ -20,16 +19,13 @@ import { LeaderboardEntry } from '../common/types/player';
     templateUrl: './app.component.html',
     styleUrls: ['./app.component.css']
 })
-export class AppComponent implements AfterViewChecked {
+export class AppComponent {
   game = inject(GameService);
   auth = inject(AuthService);
   api = inject(ApiService);
   analytics = inject(AnalyticsService);
-  roomService = inject(RoomWsService);
+  roomService = inject(RoomService);
 
-  @ViewChild('googleBtn') googleBtn?: ElementRef;
-
-  isNative = Capacitor.isNativePlatform();
   lengthInput = signal(4);
   guessInput = signal('');
 
@@ -40,17 +36,7 @@ export class AppComponent implements AfterViewChecked {
   showPrivacy = signal(false);
   nameInput = signal('');
   joinLeaderboardInput = signal(true);
-  private googleBtnInitialized = false;
-
-  ngAfterViewChecked() {
-    if (this.googleBtn && !this.googleBtnInitialized) {
-      this.googleBtnInitialized = true;
-      this.auth.initGoogleSignIn(this.googleBtn.nativeElement);
-    }
-    if (!this.googleBtn) {
-      this.googleBtnInitialized = false;
-    }
-  }
+  signingIn = signal(false);
 
   startGame() {
     if (this.lengthInput() >= 1 && this.lengthInput() <= 10) {
@@ -76,11 +62,20 @@ export class AppComponent implements AfterViewChecked {
     await this.auth.signInAsGuest();
   }
 
-  async nativeGoogleSignIn() {
-    await this.auth.signInWithGoogleNative();
+  async signInWithGoogle() {
+    if (this.signingIn()) return;
+    this.signingIn.set(true);
+    try {
+      await this.auth.signInWithGoogle();
+    } finally {
+      this.signingIn.set(false);
+    }
   }
 
   signOut() {
+    if (this.roomService.isInRoom()) {
+      void this.roomService.leaveRoom();
+    }
     this.auth.signOut();
   }
 

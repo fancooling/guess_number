@@ -1,276 +1,849 @@
-import { Injectable } from '@nestjs/common';
-import { RedisService } from '../redis/redis.service';
+import {
+  Injectable,
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import {
+  DocumentReference,
+  DocumentSnapshot,
+  Transaction,
+} from '@google-cloud/firestore';
+import { nanoid } from 'nanoid';
+import { FirestoreService } from '../firestore/firestore.service';
 import { GameService } from '../game/game.service';
-import { PlayerService } from '../player/player.service';
-import { Room, RoomInternal, RoomPlayer, RoomGameStateInternal, RoomGuessResult } from '../../common/types/room';
+import { Room, RoomGuessResult } from '../../common/types/room';
+import { LengthStats } from '../../common/types/player';
+
+export const TURN_DURATION_MS = 60_000;
+export const STALE_PLAYER_MS = 120_000;
+export const MAX_PLAYERS = 3;
+
+const DEFAULT_STATS = (): { [key: number]: LengthStats } => ({
+  3: { wins: 0, totalGuesses: 0 },
+  4: { wins: 0, totalGuesses: 0 },
+  5: { wins: 0, totalGuesses: 0 },
+});
 
 @Injectable()
 export class RoomService {
   constructor(
-    private redis: RedisService,
+    private firestore: FirestoreService,
     private gameService: GameService,
-    private playerService: PlayerService,
   ) {}
 
-  // === Read ===
+  private roomRef(roomId: string) {
+    return this.firestore.collection('rooms').doc(roomId);
+  }
 
-  async getRoom(roomId: string): Promise<RoomInternal | null> {
-    const data = await this.redis.hgetall(`room:${roomId}`);
-    if (!data || !data['name']) return null;
+  private secretRef(roomId: string) {
+    return this.firestore
+      .collection('rooms')
+      .doc(roomId)
+      .collection('private')
+      .doc('secret');
+  }
+
+  private playerRef(uid: string) {
+    return this.firestore.collection('players').doc(uid);
+  }
+
+  private validateLength(length: number): void {
+    if (!Number.isInteger(length) || length < 1 || length > 10) {
+      throw new BadRequestException('Length must be an integer between 1 and 10');
+    }
+  }
+
+  private shuffle<T>(items: T[]): T[] {
+    const arr = [...items];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  private sanitizeRoom(room: Room): Room {
+    if (!room.gameState) {
+      return { ...room };
+    }
+    const { targetNumber: _ignored, ...safeGameState } = room.gameState as any;
     return {
-      id: roomId,
-      name: data['name'],
-      creatorId: data['creatorId'],
-      creatorName: data['creatorName'],
-      status: data['status'] as any,
-      players: JSON.parse(data['players'] || '[]'),
-      gameState: data['gameState'] ? JSON.parse(data['gameState']) : undefined,
-      createdAt: parseInt(data['createdAt'] || '0', 10),
-      updatedAt: parseInt(data['updatedAt'] || '0', 10),
+      ...room,
+      gameState: safeGameState,
     };
   }
 
-  toClientRoom(room: RoomInternal): Room {
-    const { gameState, ...rest } = room;
-    if (!gameState) return { ...rest, gameState: undefined };
-    const { targetNumber, ...clientGameState } = gameState;
-    return { ...rest, gameState: clientGameState };
-  }
+  private removePlayersFromRoom(
+    room: Room,
+    removedIds: ReadonlySet<string>,
+    now: number,
+  ): Room {
+    const remainingPlayers = room.players.filter((p) => !removedIds.has(p.uid));
+    let updatedGameState = room.gameState ? { ...room.gameState } : undefined;
 
-  async getAvailableRooms(): Promise<Room[]> {
-    const roomIds = await this.redis.smembers('rooms:waiting');
-    const rooms: Room[] = [];
-    for (const id of roomIds) {
-      const room = await this.getRoom(id);
-      if (room && room.status === 'waiting') {
-        rooms.push(this.toClientRoom(room));
+    if (updatedGameState && removedIds.size > 0) {
+      const oldOrder = updatedGameState.turnOrder;
+      const newTurnOrder = oldOrder.filter((id) => !removedIds.has(id));
+      updatedGameState.turnOrder = newTurnOrder;
+
+      if (
+        room.status === 'playing' &&
+        removedIds.has(updatedGameState.currentTurnPlayerId) &&
+        newTurnOrder.length > 0
+      ) {
+        const remainingSet = new Set(newTurnOrder);
+        const oldIdx = oldOrder.indexOf(updatedGameState.currentTurnPlayerId);
+        let nextTurnPlayerId = newTurnOrder[0];
+
+        if (oldIdx >= 0 && oldOrder.length > 0) {
+          for (let step = 1; step <= oldOrder.length; step++) {
+            const candidate = oldOrder[(oldIdx + step) % oldOrder.length];
+            if (remainingSet.has(candidate)) {
+              nextTurnPlayerId = candidate;
+              break;
+            }
+          }
+        }
+
+        updatedGameState.currentTurnPlayerId = nextTurnPlayerId;
+        updatedGameState.turnStartedAt = now;
+        updatedGameState.turnExpiresAt = now + TURN_DURATION_MS;
       }
     }
-    return rooms;
+
+    return {
+      ...room,
+      players: remainingPlayers,
+      ...(updatedGameState ? { gameState: updatedGameState } : {}),
+      updatedAt: now,
+    };
+  }
+
+  private async startNewRoundInTx(
+    tx: Transaction,
+    rRef: DocumentReference,
+    roomId: string,
+    uid: string,
+    current: Room,
+    length: number,
+  ): Promise<Room> {
+    const now = Date.now();
+    const stalePlayers = current.players.filter(
+      (p) =>
+        p.uid !== current.creatorId &&
+        now - (p.lastSeen ?? current.updatedAt) > STALE_PLAYER_MS,
+    );
+    const staleRefs = stalePlayers.map((p) => this.playerRef(p.uid));
+    const staleSnaps =
+      staleRefs.length > 0
+        ? await Promise.all(staleRefs.map((ref) => tx.get(ref)))
+        : [];
+
+    const staleIds = new Set(stalePlayers.map((p) => p.uid));
+    const activePlayers = current.players.filter((p) => !staleIds.has(p.uid));
+    if (activePlayers.length < 1) {
+      throw new BadRequestException('Not enough players');
+    }
+
+    const targetNumber = this.gameService.generateNumber(length);
+    const turnOrder = this.shuffle(activePlayers.map((p) => p.uid));
+    const updatedPlayers = activePlayers.map((p) =>
+      p.uid === uid ? { ...p, lastSeen: now } : p,
+    );
+
+    for (let i = 0; i < staleSnaps.length; i++) {
+      if (
+        staleSnaps[i].exists &&
+        staleSnaps[i].data()?.['currentRoomId'] === roomId
+      ) {
+        tx.update(staleRefs[i], { currentRoomId: null });
+      }
+    }
+
+    const updatedRoom: Room = {
+      ...current,
+      status: 'playing',
+      players: updatedPlayers,
+      gameState: {
+        length,
+        currentTurnPlayerId: turnOrder[0],
+        turnOrder,
+        turnStartedAt: now,
+        turnExpiresAt: now + TURN_DURATION_MS,
+        history: [],
+      },
+      updatedAt: now,
+    };
+
+    tx.set(this.secretRef(roomId), { targetNumber });
+    tx.set(rRef, updatedRoom);
+    return updatedRoom;
+  }
+
+  // === Read ===
+
+  async getRoom(roomId: string): Promise<Room | null> {
+    const snap = await this.roomRef(roomId).get();
+    if (!snap.exists) return null;
+    return this.sanitizeRoom(snap.data() as Room);
   }
 
   // === Create ===
 
-  async createRoom(uid: string, displayName: string, name: string): Promise<RoomInternal> {
-    const roomId = this.generateId();
-    const now = Date.now();
-    const room: RoomInternal = {
-      id: roomId,
-      name,
-      creatorId: uid,
-      creatorName: displayName,
-      status: 'waiting',
-      players: [{ uid, displayName }],
-      createdAt: now,
-      updatedAt: now,
-    };
+  async createRoom(
+    uid: string,
+    fallbackDisplayName: string,
+    name: string,
+  ): Promise<Room> {
+    if (typeof name !== 'string') {
+      throw new BadRequestException('Room name must be a string');
+    }
+    const trimmedName = name.trim();
+    if (!trimmedName || trimmedName.length > 40) {
+      throw new BadRequestException('Room name must be 1-40 characters');
+    }
 
-    await this.saveRoom(room);
-    await this.redis.sadd('rooms:waiting', roomId);
-    await this.redis.sadd('rooms:active', roomId);
-    await this.redis.set(`player:room:${uid}`, roomId);
-    return room;
+    // Verify player account exists and leave any existing room cleanly before creating a new one
+    const existingPlayerSnap = await this.playerRef(uid).get();
+    if (!existingPlayerSnap.exists) {
+      throw new UnauthorizedException('Player account not found');
+    }
+    const existingRoomId =
+      (existingPlayerSnap.data()?.['currentRoomId'] as string | null) ?? null;
+    if (existingRoomId) {
+      await this.leaveRoom(uid, existingRoomId);
+    }
+
+    const roomId = nanoid(10);
+
+    const room = await this.firestore.runTransaction(async (tx) => {
+      const pRef = this.playerRef(uid);
+      const pSnap = await tx.get(pRef);
+      if (!pSnap.exists) {
+        throw new UnauthorizedException('Player account not found');
+      }
+      const displayName =
+        (pSnap.data()?.['displayName'] as string) || fallbackDisplayName;
+
+      const now = Date.now();
+      const newRoom: Room = {
+        id: roomId,
+        name: trimmedName,
+        creatorId: uid,
+        creatorName: displayName,
+        status: 'waiting',
+        players: [{ uid, displayName, lastSeen: now }],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      tx.set(this.roomRef(roomId), newRoom);
+      tx.update(pRef, { currentRoomId: roomId });
+
+      return newRoom;
+    });
+
+    return this.sanitizeRoom(room);
   }
 
   // === Join ===
 
-  async joinRoom(uid: string, displayName: string, roomId: string): Promise<RoomInternal> {
-    const room = await this.getRoom(roomId);
-    if (!room) throw new Error('Room does not exist');
-    if (room.status !== 'waiting') throw new Error('Game already in progress');
-    if (room.players.length >= 3) throw new Error('Room is full');
-    if (room.players.some(p => p.uid === uid)) throw new Error('Already in this room');
+  async joinRoom(
+    uid: string,
+    fallbackDisplayName: string,
+    roomId: string,
+  ): Promise<Room> {
+    const result = await this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const pRef = this.playerRef(uid);
+      const [roomSnap, playerSnap] = await Promise.all([
+        tx.get(rRef),
+        tx.get(pRef),
+      ]);
 
-    room.players.push({ uid, displayName });
-    room.updatedAt = Date.now();
-    await this.saveRoom(room);
-    await this.redis.set(`player:room:${uid}`, roomId);
-    return room;
+      if (!playerSnap.exists) {
+        throw new UnauthorizedException('Player account not found');
+      }
+
+      if (!roomSnap.exists) {
+        throw new NotFoundException('Room does not exist');
+      }
+
+      const room = roomSnap.data() as Room;
+      const now = Date.now();
+
+      // Check if creator is stale (> 2 min); if so, clean up the target room without touching caller's prior room
+      const creator = room.players.find((p) => p.uid === room.creatorId);
+      const creatorLastSeen = creator?.lastSeen ?? room.updatedAt;
+      if (!creator || now - creatorLastSeen > STALE_PLAYER_MS) {
+        const otherPlayerRefs = room.players
+          .filter((p) => p.uid !== uid)
+          .map((p) => this.playerRef(p.uid));
+        const otherPlayerSnaps =
+          otherPlayerRefs.length > 0
+            ? await Promise.all(otherPlayerRefs.map((ref) => tx.get(ref)))
+            : [];
+
+        tx.delete(rRef);
+        tx.delete(this.secretRef(roomId));
+        if (playerSnap.data()?.['currentRoomId'] === roomId) {
+          tx.update(pRef, { currentRoomId: null });
+        }
+        for (let i = 0; i < otherPlayerSnaps.length; i++) {
+          const snap = otherPlayerSnaps[i];
+          if (snap.exists && snap.data()?.['currentRoomId'] === roomId) {
+            tx.update(otherPlayerRefs[i], { currentRoomId: null });
+          }
+        }
+        return { staleDeleted: true as const };
+      }
+
+      if (room.status !== 'waiting') {
+        throw new BadRequestException('Game already in progress');
+      }
+      if (room.players.some((p) => p.uid === uid)) {
+        throw new BadRequestException('Already in this room');
+      }
+
+      // Identify stale non-creator players in target room before checking capacity
+      const staleOthers = room.players.filter(
+        (p) =>
+          p.uid !== room.creatorId &&
+          now - (p.lastSeen ?? room.updatedAt) > STALE_PLAYER_MS,
+      );
+      const staleIdSet = new Set(staleOthers.map((p) => p.uid));
+      const activePlayers = room.players.filter((p) => !staleIdSet.has(p.uid));
+
+      if (activePlayers.length >= MAX_PLAYERS) {
+        throw new BadRequestException('Room is full');
+      }
+
+      // === All remaining reads MUST happen before any writes ===
+      const staleRefs = staleOthers.map((p) => this.playerRef(p.uid));
+      const priorRoomId =
+        (playerSnap.data()?.['currentRoomId'] as string | null) ?? null;
+      const shouldLeavePrior = Boolean(priorRoomId && priorRoomId !== roomId);
+      const priorRoomRef = shouldLeavePrior ? this.roomRef(priorRoomId!) : null;
+
+      const [staleSnaps, priorRoomSnap] = await Promise.all([
+        staleRefs.length > 0
+          ? Promise.all(staleRefs.map((ref) => tx.get(ref)))
+          : Promise.resolve([]),
+        priorRoomRef ? tx.get(priorRoomRef) : Promise.resolve(null),
+      ]);
+
+      const priorRoom =
+        priorRoomSnap && priorRoomSnap.exists
+          ? (priorRoomSnap.data() as Room)
+          : null;
+
+      let priorOtherRefs: ReturnType<RoomService['playerRef']>[] = [];
+      let priorOtherSnaps: DocumentSnapshot[] = [];
+      if (priorRoom && priorRoom.creatorId === uid) {
+        priorOtherRefs = priorRoom.players
+          .filter((p) => p.uid !== uid)
+          .map((p) => this.playerRef(p.uid));
+        if (priorOtherRefs.length > 0) {
+          priorOtherSnaps = await Promise.all(
+            priorOtherRefs.map((ref) => tx.get(ref)),
+          );
+        }
+      }
+
+      // === Write phase (target room validated; atomically leave prior room & join target room) ===
+      if (priorRoom && priorRoomRef) {
+        if (priorRoom.creatorId === uid) {
+          tx.delete(priorRoomRef);
+          tx.delete(this.secretRef(priorRoomId!));
+          for (let i = 0; i < priorOtherSnaps.length; i++) {
+            if (
+              priorOtherSnaps[i].exists &&
+              priorOtherSnaps[i].data()?.['currentRoomId'] === priorRoomId
+            ) {
+              tx.update(priorOtherRefs[i], { currentRoomId: null });
+            }
+          }
+        } else if (priorRoom.players.some((p) => p.uid === uid)) {
+          const updatedPriorRoom = this.removePlayersFromRoom(
+            priorRoom,
+            new Set([uid]),
+            now,
+          );
+          tx.set(priorRoomRef, updatedPriorRoom);
+        }
+      }
+
+      for (let i = 0; i < staleSnaps.length; i++) {
+        if (
+          staleSnaps[i].exists &&
+          staleSnaps[i].data()?.['currentRoomId'] === roomId
+        ) {
+          tx.update(staleRefs[i], { currentRoomId: null });
+        }
+      }
+
+      const displayName =
+        (playerSnap.data()?.['displayName'] as string) || fallbackDisplayName;
+
+      const updatedRoom: Room = {
+        ...room,
+        players: [...activePlayers, { uid, displayName, lastSeen: now }],
+        updatedAt: now,
+      };
+
+      tx.set(rRef, updatedRoom);
+      tx.update(pRef, { currentRoomId: roomId });
+
+      return { staleDeleted: false as const, room: updatedRoom };
+    });
+
+    if (result.staleDeleted) {
+      throw new NotFoundException('Room has expired');
+    }
+
+    return this.sanitizeRoom(result.room);
   }
 
   // === Leave ===
 
-  async leaveRoom(uid: string): Promise<{ room: RoomInternal | null; deleted: boolean; roomId: string | null }> {
-    const roomId = await this.redis.get(`player:room:${uid}`);
-    if (!roomId) return { room: null, deleted: false, roomId: null };
-
-    const room = await this.getRoom(roomId);
-    if (!room) {
-      await this.redis.del(`player:room:${uid}`);
-      return { room: null, deleted: false, roomId };
+  async leaveRoom(
+    uid: string,
+    roomIdArg?: string,
+  ): Promise<{ room: Room | null; deleted: boolean; roomId: string | null }> {
+    let roomId = roomIdArg || null;
+    if (!roomId) {
+      const pSnap = await this.playerRef(uid).get();
+      roomId = pSnap.exists
+        ? ((pSnap.data()?.['currentRoomId'] as string | null) ?? null)
+        : null;
     }
 
-    await this.redis.del(`player:room:${uid}`);
-
-    if (room.creatorId === uid) {
-      // Creator leaves -> delete room
-      await this.deleteRoom(room);
-      return { room: null, deleted: true, roomId };
+    if (!roomId) {
+      return { room: null, deleted: false, roomId: null };
     }
 
-    // Remove player
-    room.players = room.players.filter(p => p.uid !== uid);
+    const targetRoomId = roomId;
 
-    // If it was this player's turn, advance turn
-    if (room.gameState && room.gameState.currentTurnPlayerId === uid) {
-      const newTurnOrder = room.gameState.turnOrder.filter(id => id !== uid);
-      if (newTurnOrder.length > 0) {
-        const oldIdx = room.gameState.turnOrder.indexOf(uid);
-        room.gameState.currentTurnPlayerId = newTurnOrder[oldIdx % newTurnOrder.length];
-        room.gameState.turnOrder = newTurnOrder;
-        room.gameState.turnStartedAt = Date.now();
+    return this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(targetRoomId);
+      const callerRef = this.playerRef(uid);
+      const [roomSnap, callerSnap] = await Promise.all([
+        tx.get(rRef),
+        tx.get(callerRef),
+      ]);
+
+      if (!roomSnap.exists) {
+        if (
+          callerSnap.exists &&
+          callerSnap.data()?.['currentRoomId'] === targetRoomId
+        ) {
+          tx.update(callerRef, { currentRoomId: null });
+        }
+        return { room: null, deleted: false, roomId: targetRoomId };
       }
-    } else if (room.gameState) {
-      room.gameState.turnOrder = room.gameState.turnOrder.filter(id => id !== uid);
-    }
 
-    room.updatedAt = Date.now();
-    await this.saveRoom(room);
-    return { room, deleted: false, roomId };
-  }
+      const room = roomSnap.data() as Room;
 
-  // === Game Control ===
+      if (room.creatorId === uid) {
+        // Creator leaves -> delete room + private/secret + clear all players' currentRoomId
+        const otherRefs = room.players
+          .filter((p) => p.uid !== uid)
+          .map((p) => this.playerRef(p.uid));
+        const otherSnaps =
+          otherRefs.length > 0
+            ? await Promise.all(otherRefs.map((ref) => tx.get(ref)))
+            : [];
 
-  async startGame(uid: string, length: number): Promise<RoomInternal> {
-    const roomId = await this.redis.get(`player:room:${uid}`);
-    if (!roomId) throw new Error('Not in a room');
+        tx.delete(rRef);
+        tx.delete(this.secretRef(targetRoomId));
 
-    const room = await this.getRoom(roomId);
-    if (!room) throw new Error('Room not found');
-    if (room.creatorId !== uid) throw new Error('Only creator can start');
-    if (room.status !== 'waiting' && room.status !== 'finished') throw new Error('Cannot start now');
+        if (
+          callerSnap.exists &&
+          callerSnap.data()?.['currentRoomId'] === targetRoomId
+        ) {
+          tx.update(callerRef, { currentRoomId: null });
+        }
+        for (let i = 0; i < otherSnaps.length; i++) {
+          if (
+            otherSnaps[i].exists &&
+            otherSnaps[i].data()?.['currentRoomId'] === targetRoomId
+          ) {
+            tx.update(otherRefs[i], { currentRoomId: null });
+          }
+        }
 
-    const targetNumber = this.gameService.generateNumber(length);
-    const turnOrder = [...room.players.map(p => p.uid)].sort(() => Math.random() - 0.5);
+        return { room: null, deleted: true, roomId: targetRoomId };
+      }
 
-    room.gameState = {
-      targetNumber,
-      length,
-      currentTurnPlayerId: turnOrder[0],
-      turnOrder,
-      turnStartedAt: Date.now(),
-      history: [],
-    };
-    room.status = 'playing';
-    room.updatedAt = Date.now();
+      // Non-creator leaves
+      if (
+        callerSnap.exists &&
+        callerSnap.data()?.['currentRoomId'] === targetRoomId
+      ) {
+        tx.update(callerRef, { currentRoomId: null });
+      }
 
-    await this.saveRoom(room);
-    await this.redis.srem('rooms:waiting', room.id);
-    return room;
-  }
+      if (!room.players.some((p) => p.uid === uid)) {
+        return {
+          room: this.sanitizeRoom(room),
+          deleted: false,
+          roomId: targetRoomId,
+        };
+      }
 
-  async makeGuess(uid: string, guess: string): Promise<{ room: RoomInternal; isWin: boolean }> {
-    const roomId = await this.redis.get(`player:room:${uid}`);
-    if (!roomId) throw new Error('Not in a room');
+      const updatedRoom = this.removePlayersFromRoom(
+        room,
+        new Set([uid]),
+        Date.now(),
+      );
 
-    const room = await this.getRoom(roomId);
-    if (!room || !room.gameState) throw new Error('No active game');
-    if (room.gameState.currentTurnPlayerId !== uid) throw new Error('Not your turn');
-    if (guess.length !== room.gameState.length) throw new Error('Wrong guess length');
-
-    const { greenLights, yellowLights } = this.gameService.evaluate(guess, room.gameState.targetNumber);
-    const player = room.players.find(p => p.uid === uid);
-
-    const result: RoomGuessResult = {
-      playerId: uid,
-      playerName: player?.displayName || 'Unknown',
-      guess,
-      greenLights,
-      yellowLights,
-      timestamp: Date.now(),
-    };
-
-    room.gameState.history.push(result);
-    const isWin = greenLights === room.gameState.length;
-
-    if (isWin) {
-      room.status = 'finished';
-      room.gameState.winnerId = uid;
-      room.gameState.winnerName = player?.displayName;
-
-      // Save room win
-      const guessCount = room.gameState.history.filter(h => h.playerId === uid).length;
-      await this.playerService.saveGameResult(uid, player?.displayName || '', room.gameState.length, guessCount, true);
-    } else {
-      // Advance turn
-      const turnOrder = room.gameState.turnOrder;
-      const currentIdx = turnOrder.indexOf(uid);
-      room.gameState.currentTurnPlayerId = turnOrder[(currentIdx + 1) % turnOrder.length];
-      room.gameState.turnStartedAt = Date.now();
-    }
-
-    room.updatedAt = Date.now();
-    await this.saveRoom(room);
-    return { room, isWin };
-  }
-
-  async restartGame(uid: string, length: number): Promise<RoomInternal> {
-    const roomId = await this.redis.get(`player:room:${uid}`);
-    if (!roomId) throw new Error('Not in a room');
-
-    const room = await this.getRoom(roomId);
-    if (!room) throw new Error('Room not found');
-    if (room.creatorId !== uid) throw new Error('Only creator can restart');
-    if (room.status !== 'finished') throw new Error('Game not finished');
-
-    const targetNumber = this.gameService.generateNumber(length);
-    const turnOrder = [...room.players.map(p => p.uid)].sort(() => Math.random() - 0.5);
-
-    room.gameState = {
-      targetNumber,
-      length,
-      currentTurnPlayerId: turnOrder[0],
-      turnOrder,
-      turnStartedAt: Date.now(),
-      history: [],
-    };
-    room.status = 'playing';
-    room.updatedAt = Date.now();
-
-    await this.saveRoom(room);
-    return room;
-  }
-
-  async advanceTurn(roomId: string): Promise<RoomInternal | null> {
-    const room = await this.getRoom(roomId);
-    if (!room || !room.gameState || room.status !== 'playing') return null;
-
-    const turnOrder = room.gameState.turnOrder;
-    const currentIdx = turnOrder.indexOf(room.gameState.currentTurnPlayerId);
-    room.gameState.currentTurnPlayerId = turnOrder[(currentIdx + 1) % turnOrder.length];
-    room.gameState.turnStartedAt = Date.now();
-    room.updatedAt = Date.now();
-
-    await this.saveRoom(room);
-    return room;
-  }
-
-  // === Helpers ===
-
-  private async saveRoom(room: RoomInternal): Promise<void> {
-    await this.redis.hmset(`room:${room.id}`, {
-      name: room.name,
-      creatorId: room.creatorId,
-      creatorName: room.creatorName,
-      status: room.status,
-      players: JSON.stringify(room.players),
-      gameState: room.gameState ? JSON.stringify(room.gameState) : '',
-      createdAt: String(room.createdAt),
-      updatedAt: String(room.updatedAt),
+      tx.set(rRef, updatedRoom);
+      return {
+        room: this.sanitizeRoom(updatedRoom),
+        deleted: false,
+        roomId: targetRoomId,
+      };
     });
   }
 
-  private async deleteRoom(room: RoomInternal): Promise<void> {
-    // Clean up all player mappings
-    for (const player of room.players) {
-      await this.redis.del(`player:room:${player.uid}`);
-    }
-    await this.redis.del(`room:${room.id}`);
-    await this.redis.srem('rooms:waiting', room.id);
-    await this.redis.srem('rooms:active', room.id);
+  // === Start Game ===
+
+  async startGame(uid: string, roomId: string, length: number): Promise<Room> {
+    this.validateLength(length);
+
+    const room = await this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const roomSnap = await tx.get(rRef);
+
+      if (!roomSnap.exists) {
+        throw new NotFoundException('Room not found');
+      }
+
+      const current = roomSnap.data() as Room;
+      if (current.creatorId !== uid) {
+        throw new ForbiddenException('Only creator can start');
+      }
+      if (current.status !== 'waiting' && current.status !== 'finished') {
+        throw new BadRequestException('Cannot start now');
+      }
+
+      return this.startNewRoundInTx(tx, rRef, roomId, uid, current, length);
+    });
+
+    return this.sanitizeRoom(room);
   }
 
-  private generateId(): string {
-    return Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+  // === Make Guess ===
+
+  async makeGuess(
+    uid: string,
+    roomId: string,
+    guess: string,
+  ): Promise<{ room: Room; isWin: boolean }> {
+    if (typeof guess !== 'string' || !/^\d+$/.test(guess)) {
+      throw new BadRequestException('Guess must contain only digits');
+    }
+
+    const txResult = await this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const sRef = this.secretRef(roomId);
+      const pRef = this.playerRef(uid);
+      const [roomSnap, secretSnap, playerSnap] = await Promise.all([
+        tx.get(rRef),
+        tx.get(sRef),
+        tx.get(pRef),
+      ]);
+
+      if (!roomSnap.exists) {
+        throw new NotFoundException('Room not found');
+      }
+
+      const room = roomSnap.data() as Room;
+      if (room.status !== 'playing' || !room.gameState) {
+        throw new BadRequestException('No active game');
+      }
+      if (room.gameState.currentTurnPlayerId !== uid) {
+        throw new ForbiddenException('Not your turn');
+      }
+      if (guess.length !== room.gameState.length) {
+        throw new BadRequestException('Wrong guess length');
+      }
+      if (!secretSnap.exists || !secretSnap.data()?.['targetNumber']) {
+        throw new BadRequestException('Game secret not found');
+      }
+
+      const targetNumber = secretSnap.data()!['targetNumber'] as string;
+      const { greenLights, yellowLights } = this.gameService.evaluate(
+        guess,
+        targetNumber,
+      );
+
+      const now = Date.now();
+      const player = room.players.find((p) => p.uid === uid);
+      const playerName = player?.displayName || 'Unknown';
+
+      const guessResult: RoomGuessResult = {
+        playerId: uid,
+        playerName,
+        guess,
+        greenLights,
+        yellowLights,
+        timestamp: now,
+      };
+
+      const history = [...room.gameState.history, guessResult];
+      const isWin = greenLights === room.gameState.length;
+
+      const updatedPlayers = room.players.map((p) =>
+        p.uid === uid ? { ...p, lastSeen: now } : p,
+      );
+
+      let updatedRoom: Room;
+
+      if (isWin) {
+        const guessCount = history.filter((h) => h.playerId === uid).length;
+        const length = room.gameState.length;
+
+        updatedRoom = {
+          ...room,
+          status: 'finished',
+          players: updatedPlayers,
+          gameState: {
+            ...room.gameState,
+            history,
+            winnerId: uid,
+            winnerName: playerName,
+          },
+          updatedAt: now,
+        };
+        tx.delete(sRef);
+
+        if (playerSnap.exists) {
+          const playerData = playerSnap.data() || {};
+          if (playerData['joinLeaderboard'] !== false) {
+            const existingStats: { [key: number]: LengthStats } = playerData[
+              'stats'
+            ]
+              ? { ...playerData['stats'] }
+              : DEFAULT_STATS();
+
+            const currentLengthStats = existingStats[length]
+              ? { ...existingStats[length] }
+              : { wins: 0, totalGuesses: 0 };
+
+            currentLengthStats.wins += 1;
+            currentLengthStats.totalGuesses += guessCount;
+            existingStats[length] = currentLengthStats;
+
+            const totalWins = Object.values(existingStats).reduce(
+              (sum, s) => sum + (s?.wins || 0),
+              0,
+            );
+            const roomWins = (playerData['roomWins'] || 0) + 1;
+
+            tx.update(pRef, {
+              stats: existingStats,
+              totalWins,
+              roomWins,
+            });
+          }
+        }
+      } else {
+        const turnOrder = room.gameState.turnOrder;
+        const currentIdx = turnOrder.indexOf(uid);
+        const nextTurnPlayerId =
+          turnOrder[(currentIdx + 1) % turnOrder.length];
+
+        updatedRoom = {
+          ...room,
+          players: updatedPlayers,
+          gameState: {
+            ...room.gameState,
+            history,
+            currentTurnPlayerId: nextTurnPlayerId,
+            turnStartedAt: now,
+            turnExpiresAt: now + TURN_DURATION_MS,
+          },
+          updatedAt: now,
+        };
+      }
+
+      tx.set(rRef, updatedRoom);
+      return {
+        room: updatedRoom,
+        isWin,
+      };
+    });
+
+    return {
+      room: this.sanitizeRoom(txResult.room),
+      isWin: txResult.isWin,
+    };
+  }
+
+  // === Restart Game ===
+
+  async restartGame(uid: string, roomId: string, length: number): Promise<Room> {
+    this.validateLength(length);
+
+    const room = await this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const roomSnap = await tx.get(rRef);
+
+      if (!roomSnap.exists) {
+        throw new NotFoundException('Room not found');
+      }
+
+      const current = roomSnap.data() as Room;
+      if (current.creatorId !== uid) {
+        throw new ForbiddenException('Only creator can restart');
+      }
+      if (current.status !== 'finished') {
+        throw new BadRequestException('Game not finished');
+      }
+
+      return this.startNewRoundInTx(tx, rRef, roomId, uid, current, length);
+    });
+
+    return this.sanitizeRoom(room);
+  }
+
+  // === Timeout (Idempotent) ===
+
+  async handleTimeout(uid: string, roomId: string): Promise<Room> {
+    const room = await this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const roomSnap = await tx.get(rRef);
+
+      if (!roomSnap.exists) {
+        throw new NotFoundException('Room not found');
+      }
+
+      const current = roomSnap.data() as Room;
+      if (!current.players.some((p) => p.uid === uid)) {
+        throw new ForbiddenException('Not a member of this room');
+      }
+
+      if (current.status !== 'playing' || !current.gameState) {
+        return current;
+      }
+
+      const now = Date.now();
+      if (now < current.gameState.turnExpiresAt) {
+        // Idempotent no-op: turn has not expired yet
+        return current;
+      }
+
+      const turnOrder = current.gameState.turnOrder;
+      if (turnOrder.length === 0) {
+        return current;
+      }
+
+      const currentIdx = turnOrder.indexOf(current.gameState.currentTurnPlayerId);
+      const nextTurnPlayerId = turnOrder[(currentIdx + 1) % turnOrder.length];
+
+      const updatedRoom: Room = {
+        ...current,
+        gameState: {
+          ...current.gameState,
+          currentTurnPlayerId: nextTurnPlayerId,
+          turnStartedAt: now,
+          turnExpiresAt: now + TURN_DURATION_MS,
+        },
+        updatedAt: now,
+      };
+
+      tx.set(rRef, updatedRoom);
+      return updatedRoom;
+    });
+
+    return this.sanitizeRoom(room);
+  }
+
+  // === Heartbeat & Stale Pruning ===
+
+  async heartbeat(
+    uid: string,
+    roomId: string,
+  ): Promise<{ room: Room | null; deleted: boolean }> {
+    return this.firestore.runTransaction(async (tx) => {
+      const rRef = this.roomRef(roomId);
+      const roomSnap = await tx.get(rRef);
+
+      if (!roomSnap.exists) {
+        return { room: null, deleted: true };
+      }
+
+      const current = roomSnap.data() as Room;
+      if (!current.players.some((p) => p.uid === uid)) {
+        throw new ForbiddenException('Not a member of this room');
+      }
+
+      const now = Date.now();
+      const playersWithUpdatedSelf = current.players.map((p) =>
+        p.uid === uid ? { ...p, lastSeen: now } : p,
+      );
+
+      // Check if creator is stale (> 2 min)
+      const creator = playersWithUpdatedSelf.find(
+        (p) => p.uid === current.creatorId,
+      );
+      const creatorLastSeen = creator?.lastSeen ?? current.updatedAt;
+      if (!creator || now - creatorLastSeen > STALE_PLAYER_MS) {
+        const playerRefs = playersWithUpdatedSelf.map((p) =>
+          this.playerRef(p.uid),
+        );
+        const playerSnaps = await Promise.all(
+          playerRefs.map((ref) => tx.get(ref)),
+        );
+
+        tx.delete(rRef);
+        tx.delete(this.secretRef(roomId));
+        for (let i = 0; i < playerSnaps.length; i++) {
+          if (
+            playerSnaps[i].exists &&
+            playerSnaps[i].data()?.['currentRoomId'] === roomId
+          ) {
+            tx.update(playerRefs[i], { currentRoomId: null });
+          }
+        }
+        return { room: null, deleted: true };
+      }
+
+      // Check for stale non-creator players (> 2 min)
+      const stalePlayers = playersWithUpdatedSelf.filter(
+        (p) =>
+          p.uid !== current.creatorId &&
+          now - (p.lastSeen ?? current.updatedAt) > STALE_PLAYER_MS,
+      );
+
+      const staleRefs = stalePlayers.map((p) => this.playerRef(p.uid));
+      const staleSnaps =
+        staleRefs.length > 0
+          ? await Promise.all(staleRefs.map((ref) => tx.get(ref)))
+          : [];
+
+      const staleIds = new Set(stalePlayers.map((p) => p.uid));
+
+      for (let i = 0; i < staleSnaps.length; i++) {
+        if (
+          staleSnaps[i].exists &&
+          staleSnaps[i].data()?.['currentRoomId'] === roomId
+        ) {
+          tx.update(staleRefs[i], { currentRoomId: null });
+        }
+      }
+
+      const updatedRoom = this.removePlayersFromRoom(
+        { ...current, players: playersWithUpdatedSelf },
+        staleIds,
+        now,
+      );
+
+      tx.set(rRef, updatedRoom);
+      return { room: this.sanitizeRoom(updatedRoom), deleted: false };
+    });
   }
 }

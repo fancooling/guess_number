@@ -1,7 +1,7 @@
 import { Component, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { RoomWsService } from '../../services/room-ws.service';
+import { RoomService } from '../../services/room.service';
 import { AuthService } from '../../services/auth.service';
 
 @Component({
@@ -132,7 +132,7 @@ import { AuthService } from '../../services/auth.service';
             <div class="flex items-center justify-center gap-3 mb-3">
               <button *ngFor="let len of [3, 4, 5]"
                 (click)="selectedLength.set(len)"
-                [class.ring-3]="selectedLength() === len"
+                [class.ring-2]="selectedLength() === len"
                 [class.ring-indigo-300]="selectedLength() === len"
                 [class.bg-indigo-50]="selectedLength() === len"
                 class="px-4 py-2 rounded-xl bg-gray-50 hover:bg-gray-100 text-gray-600 font-bold text-sm shadow-sm transition-all">
@@ -159,7 +159,7 @@ import { AuthService } from '../../services/auth.service';
   `
 })
 export class RoomGameComponent {
-  roomService = inject(RoomWsService);
+  roomService = inject(RoomService);
   auth = inject(AuthService);
 
   guessInput = signal('');
@@ -191,7 +191,7 @@ export class RoomGameComponent {
 
   submitGuess() {
     const guess = this.guessInput();
-    if (!guess) return;
+    if (!guess || guess.length !== this.roomService.currentRoom()?.gameState?.length) return;
     this.roomService.makeRoomGuess(guess);
     this.guessInput.set('');
   }

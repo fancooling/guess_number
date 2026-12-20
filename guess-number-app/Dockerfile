@@ -1,21 +1,27 @@
-# Stage 1: Build Angular + NestJS
+# Stage 1: Build NestJS backend
 FROM node:22-alpine AS build
 WORKDIR /app
+
 COPY package.json package-lock.json ./
 RUN npm ci --legacy-peer-deps
-COPY . .
-ARG GOOGLE_CLIENT_ID
-ENV GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID
-RUN npm run build -- --configuration production
+
+COPY nest-cli.json tsconfig.json tsconfig.server.json ./
+COPY src/server ./src/server
+COPY src/common ./src/common
+
 RUN npm run build:server
 
 # Stage 2: Production runtime
 FROM node:22-alpine
 WORKDIR /app
-COPY --from=build /app/dist/guess-number-app/browser ./server/public
-COPY --from=build /app/dist/server ./server
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/package.json ./
 
-EXPOSE 3000
-CMD ["node", "server/server/main.js"]
+ENV NODE_ENV=production
+ENV PORT=8080
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --legacy-peer-deps
+
+COPY --from=build /app/dist/server ./dist/server
+
+EXPOSE 8080
+CMD ["node", "dist/server/server/main.js"]

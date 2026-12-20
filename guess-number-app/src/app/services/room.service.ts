@@ -1,34 +1,59 @@
-import { Injectable, inject, signal, computed, OnDestroy, NgZone } from '@angular/core';
 import {
-  collection, doc, setDoc, getDoc, updateDoc, deleteDoc,
-  query, where, onSnapshot, Timestamp, runTransaction,
-  CollectionReference, Transaction, DocumentSnapshot
+  Injectable,
+  inject,
+  signal,
+  computed,
+  OnDestroy,
+  NgZone,
+  effect,
+  untracked,
+} from '@angular/core';
+import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
+import { firstValueFrom } from 'rxjs';
+import {
+  collection,
+  doc,
+  limit,
+  query,
+  where,
+  onSnapshot,
+  Unsubscribe,
 } from 'firebase/firestore';
-import type { Unsubscribe } from 'firebase/firestore';
 import { db } from '../firebase.config';
 import { AuthService } from './auth.service';
-import { FirestoreService } from './firestore.service';
-import { Room, RoomPlayer, RoomGuessResult, RoomGameState } from '../models/room';
-import { evaluateGuess } from '../utils/guess-evaluator';
+import { AnalyticsService } from './analytics.service';
+import { Room } from '../../common/types/room';
+
+const STALE_MS = 120_000;
+const LOBBY_STALE_REFRESH_MS = 15_000;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const TURN_TIMER_INTERVAL_MS = 500;
+const DEFAULT_TURN_SECONDS = 60;
+
+interface HeartbeatResponse {
+  ok: boolean;
+  deleted: boolean;
+  room?: Room;
+}
 
 @Injectable({
-  providedIn: 'root'
+  providedIn: 'root',
 })
 export class RoomService implements OnDestroy {
+  private http = inject(HttpClient);
   private auth = inject(AuthService);
-  private firestoreService = inject(FirestoreService);
+  private analytics = inject(AnalyticsService);
   private ngZone = inject(NgZone);
 
-  private roomsCollection = collection(db, 'rooms') as CollectionReference;
-
-  // Signals
   private _availableRooms = signal<Room[]>([]);
   private _currentRoom = signal<Room | null>(null);
-  private _turnTimeRemaining = signal<number>(60);
+  private _turnTimeRemaining = signal<number>(DEFAULT_TURN_SECONDS);
+  private _notification = signal<string | null>(null);
 
   availableRooms = this._availableRooms.asReadonly();
   currentRoom = this._currentRoom.asReadonly();
   turnTimeRemaining = this._turnTimeRemaining.asReadonly();
+  notification = this._notification.asReadonly();
 
   isInRoom = computed(() => this._currentRoom() !== null);
   isRoomCreator = computed(() => {
@@ -39,398 +64,457 @@ export class RoomService implements OnDestroy {
   isMyTurn = computed(() => {
     const room = this._currentRoom();
     const uid = this.auth.getUserId();
-    return room?.status === 'playing' && room.gameState?.currentTurnPlayerId === uid;
+    return (
+      room?.status === 'playing' && room.gameState?.currentTurnPlayerId === uid
+    );
   });
 
-  // Subscriptions
-  private roomListUnsub: Unsubscribe | null = null;
-  private currentRoomUnsub: Unsubscribe | null = null;
-  private keepAliveInterval: ReturnType<typeof setInterval> | null = null;
+  private lobbyUnsub: Unsubscribe | null = null;
+  private lobbyStaleInterval: ReturnType<typeof setInterval> | null = null;
+  private rawLobbyRooms: Room[] = [];
+
+  private roomUnsub: Unsubscribe | null = null;
+  private activeRoomId: string | null = null;
   private timerInterval: ReturnType<typeof setInterval> | null = null;
-  private staleCheckInterval: ReturnType<typeof setInterval> | null = null;
+  private activeTimerTurnKey: string | null = null;
+  private timeoutInFlight = false;
+  private nextTimeoutAttemptAt = 0;
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+
+  private lastToken: string | null = null;
+  private leavingSelf = false;
+  private unloadSent = false;
 
   constructor() {
-    // Listen to auth changes to subscribe/unsubscribe from room list
-    this.auth.firebaseUser.subscribe(user => {
-      if (user && !user.isAnonymous) {
-        this.subscribeToAvailableRooms();
-      } else {
-        this.unsubscribeFromRoomList();
-        if (this._currentRoom()) {
-          this.leaveRoom();
+    effect(() => {
+      const state = this.auth.authState();
+      const firebaseReady = this.auth.firebaseAuthReady();
+      const token = this.auth.token();
+      const inRoom = this.isInRoom();
+
+      if (state === 'authenticated') {
+        if (token) {
+          this.lastToken = token;
         }
+        if (firebaseReady && !inRoom) {
+          this.subscribeToLobby();
+        } else {
+          this.unsubscribeFromLobby();
+          if (firebaseReady && inRoom && this.activeRoomId && !this.roomUnsub) {
+            this.subscribeToRoom(this.activeRoomId);
+          }
+        }
+      } else {
+        this.unsubscribeFromLobby();
+        const activeRoom = untracked(() => this._currentRoom());
+        if (activeRoom) {
+          const capturedToken = this.lastToken;
+          void this.leaveRoom(capturedToken);
+        }
+        this.lastToken = null;
       }
     });
 
-    // Cleanup on page unload
-    window.addEventListener('beforeunload', this.handleBeforeUnload);
-    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.handleUnload);
+      window.addEventListener('beforeunload', this.handleUnload);
+    }
   }
 
-  ngOnDestroy() {
-    this.cleanup();
-    window.removeEventListener('beforeunload', this.handleBeforeUnload);
-    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
-  }
+  // === Public Actions ===
 
-  private handleBeforeUnload = () => {
-    if (this._currentRoom()) {
-      // Use sendBeacon for reliability on unload
-      this.leaveRoom();
-    }
-  };
-
-  private handleVisibilityChange = () => {
-    if (document.visibilityState === 'hidden' && this._currentRoom()) {
-      this.sendKeepAlive();
-    }
-  };
-
-  // === Room List Subscription ===
-
-  private subscribeToAvailableRooms(): void {
-    this.unsubscribeFromRoomList();
-    const q = query(this.roomsCollection, where('status', '==', 'waiting'));
-    this.roomListUnsub = onSnapshot(q, (snapshot) => {
-      this.ngZone.run(() => {
-        const rooms: Room[] = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        } as Room));
-        this._availableRooms.set(rooms);
-      });
-    });
-  }
-
-  private unsubscribeFromRoomList(): void {
-    if (this.roomListUnsub) {
-      this.roomListUnsub();
-      this.roomListUnsub = null;
-    }
-    this._availableRooms.set([]);
-  }
-
-  // === Room CRUD ===
-
-  async createRoom(name: string): Promise<string> {
-    const uid = this.auth.getUserId();
-    const displayName = this.auth.displayName();
-    if (!uid || this.auth.authState() !== 'authenticated') {
-      throw new Error('Must be authenticated to create a room');
+  async createRoom(name: string): Promise<void> {
+    const token = this.auth.getToken();
+    if (!token) {
+      this._notification.set('Please sign in to create a room.');
+      return;
     }
 
-    const roomRef = doc(this.roomsCollection);
-    const now = Timestamp.now();
-    const room: Room = {
-      id: roomRef.id,
-      name,
-      creatorId: uid,
-      creatorName: displayName,
-      status: 'waiting',
-      players: [{
-        uid,
-        displayName,
-        lastKeepAlive: now
-      }],
-      createdAt: now,
-      updatedAt: now
-    };
-
-    await setDoc(roomRef, room);
-    this.subscribeToRoom(roomRef.id);
-    this.startKeepAlive();
-    return roomRef.id;
+    try {
+      const room = await firstValueFrom(
+        this.http.post<Room>(
+          '/api/rooms',
+          { name },
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.enterRoom(room);
+    } catch (err) {
+      console.error('Error creating room:', err);
+      this._notification.set(
+        this.extractErrorMessage(err, 'Failed to create room.'),
+      );
+    }
   }
 
   async joinRoom(roomId: string): Promise<void> {
-    const uid = this.auth.getUserId();
-    const displayName = this.auth.displayName();
-    if (!uid || this.auth.authState() !== 'authenticated') {
-      throw new Error('Must be authenticated to join a room');
+    const token = this.auth.getToken();
+    if (!token) {
+      this._notification.set('Please sign in to join a room.');
+      return;
     }
 
-    const roomRef = doc(this.roomsCollection, roomId);
-
-    await runTransaction(db, async (transaction: Transaction) => {
-      const roomDoc = await transaction.get(roomRef);
-      if (!roomDoc.exists()) throw new Error('Room does not exist');
-
-      const data = roomDoc.data() as Room;
-      if (data.status !== 'waiting') throw new Error('Game already in progress');
-      if (data.players.length >= 3) throw new Error('Room is full');
-      if (data.players.some(p => p.uid === uid)) throw new Error('Already in this room');
-
-      const newPlayer: RoomPlayer = {
-        uid,
-        displayName,
-        lastKeepAlive: Timestamp.now()
-      };
-
-      transaction.update(roomRef, {
-        players: [...data.players, newPlayer],
-        updatedAt: Timestamp.now()
-      });
-    });
-
-    this.subscribeToRoom(roomId);
-    this.startKeepAlive();
+    try {
+      const room = await firstValueFrom(
+        this.http.post<Room>(
+          `/api/rooms/${encodeURIComponent(roomId)}/join`,
+          {},
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.enterRoom(room);
+    } catch (err) {
+      console.error('Error joining room:', err);
+      this._notification.set(
+        this.extractErrorMessage(err, 'Failed to join room.'),
+      );
+    }
   }
 
-  async leaveRoom(): Promise<void> {
+  async leaveRoom(tokenOverride?: string | null): Promise<void> {
     const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || !uid) return;
+    if (!room) return;
 
-    this.stopKeepAlive();
-    this.stopTimer();
-    this.stopStaleCheck();
-    this.unsubscribeFromRoom();
+    const roomId = room.id;
+    const token = tokenOverride ?? this.auth.getToken() ?? this.lastToken;
 
-    if (room.creatorId === uid) {
-      // Creator leaves -> delete room
-      await deleteDoc(doc(this.roomsCollection, room.id));
-    } else {
-      // Remove player from room
-      const roomRef = doc(this.roomsCollection, room.id);
-      try {
-        await runTransaction(db, async (transaction: Transaction) => {
-          const roomDoc = await transaction.get(roomRef);
-          if (!roomDoc.exists()) return;
+    this.leavingSelf = true;
+    this.cleanupActiveRoom();
 
-          const data = roomDoc.data() as Room;
-          const updatedPlayers = data.players.filter(p => p.uid !== uid);
-
-          const updates: any = {
-            players: updatedPlayers,
-            updatedAt: Timestamp.now()
-          };
-
-          // If it was this player's turn, advance turn
-          if (data.gameState && data.gameState.currentTurnPlayerId === uid) {
-            const updatedTurnOrder = data.gameState.turnOrder.filter(id => id !== uid);
-            if (updatedTurnOrder.length > 0) {
-              const currentIndex = data.gameState.turnOrder.indexOf(uid);
-              const nextIndex = currentIndex % updatedTurnOrder.length;
-              updates['gameState.currentTurnPlayerId'] = updatedTurnOrder[nextIndex];
-              updates['gameState.turnOrder'] = updatedTurnOrder;
-              updates['gameState.turnStartedAt'] = Timestamp.now();
-            }
-          }
-
-          transaction.update(roomRef, updates);
-        });
-      } catch (e) {
-        // Room may already be deleted
+    try {
+      if (token) {
+        await firstValueFrom(
+          this.http.post(
+            `/api/rooms/${encodeURIComponent(roomId)}/leave`,
+            {},
+            { headers: this.buildHeaders(token) },
+          ),
+        );
       }
+    } catch (err) {
+      if (
+        !(err instanceof HttpErrorResponse) ||
+        (err.status !== 401 && err.status !== 404)
+      ) {
+        console.error('Error leaving room:', err);
+      }
+    } finally {
+      this.leavingSelf = false;
     }
-
-    this._currentRoom.set(null);
   }
-
-  // === Game Control ===
 
   async startGame(length: number): Promise<void> {
     const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || room.creatorId !== uid) throw new Error('Only creator can start the game');
-    if (room.status !== 'waiting' && room.status !== 'finished') throw new Error('Cannot start game now');
+    const token = this.auth.getToken();
+    if (!room || !token) return;
 
-    const targetNumber = this.generateRandomNumber(length);
-    const playerIds = room.players.map(p => p.uid);
-    // Shuffle turn order
-    const turnOrder = [...playerIds].sort(() => Math.random() - 0.5);
-
-    const gameState: RoomGameState = {
-      targetNumber,
-      length,
-      currentTurnPlayerId: turnOrder[0],
-      turnOrder,
-      turnStartedAt: Timestamp.now(),
-      history: []
-    };
-
-    await updateDoc(doc(this.roomsCollection, room.id), {
-      status: 'playing',
-      gameState,
-      updatedAt: Timestamp.now()
-    });
+    const playerCount = room.players.length;
+    try {
+      const updated = await firstValueFrom(
+        this.http.post<Room>(
+          `/api/rooms/${encodeURIComponent(room.id)}/start`,
+          { length },
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.analytics.event('start_room_game', {
+        digits: length,
+        players: playerCount,
+      });
+      this.applyRoomState(updated);
+    } catch (err) {
+      console.error('Error starting game:', err);
+      this._notification.set(
+        this.extractErrorMessage(err, 'Failed to start game.'),
+      );
+    }
   }
 
   async makeRoomGuess(guess: string): Promise<void> {
     const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    const displayName = this.auth.displayName();
-    if (!room || !room.gameState || !uid) return;
-    if (room.gameState.currentTurnPlayerId !== uid) return;
-    if (guess.length !== room.gameState.length) return;
+    const token = this.auth.getToken();
+    if (!room || !token) return;
 
-    const roomRef = doc(this.roomsCollection, room.id);
-
-    await runTransaction(db, async (transaction: Transaction) => {
-      const roomDoc = await transaction.get(roomRef);
-      if (!roomDoc.exists()) return;
-
-      const data = roomDoc.data() as Room;
-      if (!data.gameState || data.gameState.currentTurnPlayerId !== uid) return;
-
-      const { greenLights, yellowLights } = evaluateGuess(guess, data.gameState.targetNumber);
-
-      const result: RoomGuessResult = {
-        playerId: uid,
-        playerName: displayName,
-        guess,
-        greenLights,
-        yellowLights,
-        timestamp: Timestamp.now()
-      };
-
-      const updatedHistory = [...data.gameState.history, result];
-      const isWin = greenLights === data.gameState.length;
-
-      if (isWin) {
-        transaction.update(roomRef, {
-          status: 'finished',
-          'gameState.history': updatedHistory,
-          'gameState.winnerId': uid,
-          'gameState.winnerName': displayName,
-          updatedAt: Timestamp.now()
-        });
-      } else {
-        // Advance turn
-        const turnOrder = data.gameState.turnOrder;
-        const currentIndex = turnOrder.indexOf(uid);
-        const nextIndex = (currentIndex + 1) % turnOrder.length;
-
-        transaction.update(roomRef, {
-          'gameState.history': updatedHistory,
-          'gameState.currentTurnPlayerId': turnOrder[nextIndex],
-          'gameState.turnStartedAt': Timestamp.now(),
-          updatedAt: Timestamp.now()
-        });
-      }
-    });
+    try {
+      const updated = await firstValueFrom(
+        this.http.post<Room>(
+          `/api/rooms/${encodeURIComponent(room.id)}/guess`,
+          { guess },
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.analytics.event('room_guess');
+      this.applyRoomState(updated);
+    } catch (err) {
+      console.error('Error submitting guess:', err);
+      this._notification.set(
+        this.extractErrorMessage(err, 'Failed to submit guess.'),
+      );
+    }
   }
 
   async restartGame(length: number): Promise<void> {
     const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || room.creatorId !== uid || room.status !== 'finished') return;
+    const token = this.auth.getToken();
+    if (!room || !token) return;
 
-    const targetNumber = this.generateRandomNumber(length);
-    const playerIds = room.players.map(p => p.uid);
-    const turnOrder = [...playerIds].sort(() => Math.random() - 0.5);
-
-    const gameState: RoomGameState = {
-      targetNumber,
-      length,
-      currentTurnPlayerId: turnOrder[0],
-      turnOrder,
-      turnStartedAt: Timestamp.now(),
-      history: []
-    };
-
-    await updateDoc(doc(this.roomsCollection, room.id), {
-      status: 'playing',
-      gameState,
-      updatedAt: Timestamp.now()
-    });
+    const playerCount = room.players.length;
+    try {
+      const updated = await firstValueFrom(
+        this.http.post<Room>(
+          `/api/rooms/${encodeURIComponent(room.id)}/restart`,
+          { length },
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.analytics.event('start_room_game', {
+        digits: length,
+        players: playerCount,
+      });
+      this.applyRoomState(updated);
+    } catch (err) {
+      console.error('Error restarting game:', err);
+      this._notification.set(
+        this.extractErrorMessage(err, 'Failed to restart game.'),
+      );
+    }
   }
 
-  // === Room Subscription ===
+  dismissNotification(): void {
+    this._notification.set(null);
+  }
+
+  ngOnDestroy(): void {
+    this.unsubscribeFromLobby();
+    this.cleanupActiveRoom();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.handleUnload);
+      window.removeEventListener('beforeunload', this.handleUnload);
+    }
+  }
+
+  // === Lobby Listener ===
+
+  private subscribeToLobby(): void {
+    if (this.lobbyUnsub) return;
+
+    const q = query(
+      collection(db, 'rooms'),
+      where('status', '==', 'waiting'),
+      limit(50),
+    );
+    this.lobbyUnsub = onSnapshot(
+      q,
+      (snapshot) => {
+        this.ngZone.run(() => {
+          this.rawLobbyRooms = snapshot.docs.map((d) => ({
+            ...(d.data() as Room),
+            id: d.id,
+          }));
+          this.refreshFilteredLobbyRooms();
+        });
+      },
+      (err) => {
+        console.error('Lobby listener error:', err);
+      },
+    );
+
+    this.lobbyStaleInterval = setInterval(() => {
+      this.ngZone.run(() => {
+        this.refreshFilteredLobbyRooms();
+      });
+    }, LOBBY_STALE_REFRESH_MS);
+  }
+
+  private unsubscribeFromLobby(): void {
+    if (this.lobbyUnsub) {
+      this.lobbyUnsub();
+      this.lobbyUnsub = null;
+    }
+    if (this.lobbyStaleInterval) {
+      clearInterval(this.lobbyStaleInterval);
+      this.lobbyStaleInterval = null;
+    }
+    this.rawLobbyRooms = [];
+    this._availableRooms.set([]);
+  }
+
+  private refreshFilteredLobbyRooms(): void {
+    const now = Date.now();
+    const fresh = this.rawLobbyRooms.filter((room) =>
+      this.isRoomFresh(room, now),
+    );
+    this._availableRooms.set(fresh);
+  }
+
+  private isRoomFresh(room: Room, now: number): boolean {
+    const creator = room.players?.find((p) => p.uid === room.creatorId);
+    const creatorLastSeen = creator?.lastSeen ?? room.updatedAt ?? 0;
+    return now - creatorLastSeen <= STALE_MS;
+  }
+
+  // === Active Room Listener & Lifecycle ===
+
+  private enterRoom(room: Room): void {
+    this.unsubscribeFromLobby();
+    this.cleanupActiveRoom();
+
+    this.leavingSelf = false;
+    this.unloadSent = false;
+    this.activeRoomId = room.id;
+    this.timeoutInFlight = false;
+    this.nextTimeoutAttemptAt = 0;
+
+    this._currentRoom.set(room);
+    this.syncTurnTimer(room);
+    if (this.auth.firebaseAuthReady()) {
+      this.subscribeToRoom(room.id);
+    }
+    this.startHeartbeat(room.id);
+  }
 
   private subscribeToRoom(roomId: string): void {
     this.unsubscribeFromRoom();
-    const roomRef = doc(this.roomsCollection, roomId);
-    this.currentRoomUnsub = onSnapshot(roomRef, (snapshot: DocumentSnapshot) => {
-      this.ngZone.run(() => {
-        if (!snapshot.exists()) {
-          // Room was deleted
-          this.stopKeepAlive();
-          this.stopTimer();
-          this.stopStaleCheck();
-          this._currentRoom.set(null);
-          return;
-        }
 
-        const room = { id: snapshot.id, ...snapshot.data() } as Room;
-        this._currentRoom.set(room);
+    const roomRef = doc(db, 'rooms', roomId);
+    this.roomUnsub = onSnapshot(
+      roomRef,
+      (snap) => {
+        this.ngZone.run(() => {
+          if (this.activeRoomId !== roomId) return;
 
-        // Manage timer based on game state
-        if (room.status === 'playing' && room.gameState) {
-          this.startTimer(room.gameState.turnStartedAt);
-          this.startStaleCheck();
-        } else {
-          this.stopTimer();
-          this.stopStaleCheck();
-        }
+          if (!snap.exists()) {
+            if (snap.metadata.fromCache) return;
+            const wasSelfLeave = this.leavingSelf;
+            this.cleanupActiveRoom();
+            if (!wasSelfLeave) {
+              this._notification.set('The room has been closed by the host.');
+            }
+            return;
+          }
 
-        // Handle win - save to leaderboard
-        if (room.status === 'finished' && room.gameState?.winnerId) {
-          this.handleGameFinished(room);
-        }
+          const room = { ...(snap.data() as Room), id: snap.id };
+          this.applyRoomState(room, snap.metadata.fromCache);
+        });
+      },
+      (err) => {
+        console.error('Room listener error:', err);
+      },
+    );
+  }
+
+  private applyRoomState(room: Room, fromCache = false): void {
+    if (this.activeRoomId !== room.id) return;
+
+    const uid = this.auth.getUserId();
+    const current = this._currentRoom();
+    if (current && current.id === room.id) {
+      if (fromCache && room.updatedAt < current.updatedAt) {
+        return;
+      }
+      if (
+        fromCache &&
+        room.updatedAt <= current.updatedAt &&
+        uid &&
+        !room.players?.some((p) => p.uid === uid)
+      ) {
+        return;
+      }
+      if (
+        room.updatedAt < current.updatedAt &&
+        (room.gameState?.history?.length ?? 0) <=
+          (current.gameState?.history?.length ?? 0)
+      ) {
+        return;
+      }
+    }
+
+    if (uid && !room.players?.some((p) => p.uid === uid)) {
+      const wasSelfLeave = this.leavingSelf;
+      this.cleanupActiveRoom();
+      if (!wasSelfLeave) {
+        this._notification.set(
+          'You have been removed from the room due to inactivity.',
+        );
+      }
+      return;
+    }
+
+    const prevStatus = this._currentRoom()?.status;
+    this._currentRoom.set(room);
+
+    if (prevStatus === 'playing' && room.status === 'finished') {
+      this.analytics.event('finish_room_game', {
+        digits: room.gameState?.length || 0,
+        steps: room.gameState?.history?.length || 0,
+        winner: room.gameState?.winnerName || '',
       });
-    });
+    }
+
+    this.syncTurnTimer(room);
   }
 
   private unsubscribeFromRoom(): void {
-    if (this.currentRoomUnsub) {
-      this.currentRoomUnsub();
-      this.currentRoomUnsub = null;
+    if (this.roomUnsub) {
+      this.roomUnsub();
+      this.roomUnsub = null;
     }
   }
 
-  // === Keep-Alive ===
-
-  private startKeepAlive(): void {
-    this.stopKeepAlive();
-    this.sendKeepAlive();
-    this.keepAliveInterval = setInterval(() => this.sendKeepAlive(), 30000);
-  }
-
-  private stopKeepAlive(): void {
-    if (this.keepAliveInterval) {
-      clearInterval(this.keepAliveInterval);
-      this.keepAliveInterval = null;
-    }
-  }
-
-  private async sendKeepAlive(): Promise<void> {
-    const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || !uid) return;
-
-    const roomRef = doc(this.roomsCollection, room.id);
-    try {
-      await runTransaction(db, async (transaction: Transaction) => {
-        const roomDoc = await transaction.get(roomRef);
-        if (!roomDoc.exists()) return;
-
-        const data = roomDoc.data() as Room;
-        const updatedPlayers = data.players.map(p =>
-          p.uid === uid ? { ...p, lastKeepAlive: Timestamp.now() } : p
-        );
-        transaction.update(roomRef, { players: updatedPlayers });
-      });
-    } catch (e) {
-      // Room may have been deleted
-    }
-  }
-
-  // === Turn Timer ===
-
-  private startTimer(turnStartedAt: Timestamp): void {
+  private cleanupActiveRoom(): void {
+    this.activeRoomId = null;
+    this.unsubscribeFromRoom();
     this.stopTimer();
-    const updateRemaining = () => {
-      const elapsed = (Date.now() - turnStartedAt.toMillis()) / 1000;
-      const remaining = Math.max(0, 60 - Math.floor(elapsed));
+    this.stopHeartbeat();
+    this.timeoutInFlight = false;
+    this.nextTimeoutAttemptAt = 0;
+    this._currentRoom.set(null);
+    this._turnTimeRemaining.set(DEFAULT_TURN_SECONDS);
+  }
+
+  // === Local Turn Countdown & Idempotent Timeout ===
+
+  private syncTurnTimer(room: Room): void {
+    if (room.status !== 'playing' || !room.gameState?.turnExpiresAt) {
+      this.stopTimer();
+      return;
+    }
+
+    const { turnStartedAt, turnExpiresAt } = room.gameState;
+    const turnKey = `${room.id}:${turnStartedAt}`;
+
+    if (this.activeTimerTurnKey === turnKey && this.timerInterval !== null) {
+      return;
+    }
+
+    this.stopTimer();
+    this.activeTimerTurnKey = turnKey;
+
+    const tick = () => {
+      if (this.activeRoomId !== room.id) {
+        this.stopTimer();
+        return;
+      }
+
+      const remaining = Math.max(
+        0,
+        Math.ceil((turnExpiresAt - Date.now()) / 1000),
+      );
       this._turnTimeRemaining.set(remaining);
 
-      if (remaining <= 0) {
-        this.handleTurnTimeout();
+      if (
+        remaining === 0 &&
+        !this.timeoutInFlight &&
+        Date.now() >= this.nextTimeoutAttemptAt
+      ) {
+        void this.triggerTimeout(room.id, turnStartedAt);
       }
     };
-    updateRemaining();
-    this.timerInterval = setInterval(updateRemaining, 1000);
+
+    tick();
+    this.timerInterval = setInterval(() => {
+      this.ngZone.run(tick);
+    }, TURN_TIMER_INTERVAL_MS);
   }
 
   private stopTimer(): void {
@@ -438,185 +522,153 @@ export class RoomService implements OnDestroy {
       clearInterval(this.timerInterval);
       this.timerInterval = null;
     }
-    this._turnTimeRemaining.set(60);
+    this.activeTimerTurnKey = null;
+    this.timeoutInFlight = false;
+    this.nextTimeoutAttemptAt = 0;
+    this._turnTimeRemaining.set(DEFAULT_TURN_SECONDS);
   }
 
-  private async handleTurnTimeout(): Promise<void> {
-    this.stopTimer();
-    const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || !room.gameState || room.status !== 'playing') return;
+  private async triggerTimeout(
+    roomId: string,
+    expectedTurnStartedAt: number,
+  ): Promise<void> {
+    const token = this.auth.getToken();
+    if (!token || this.activeRoomId !== roomId) return;
 
-    // Only the current turn player's client or the creator advances the turn
-    const isCurrentTurnPlayer = room.gameState.currentTurnPlayerId === uid;
-    const isCreator = room.creatorId === uid;
-    if (!isCurrentTurnPlayer && !isCreator) return;
-
-    const roomRef = doc(this.roomsCollection, room.id);
+    const expectedTurnKey = `${roomId}:${expectedTurnStartedAt}`;
+    this.timeoutInFlight = true;
     try {
-      await runTransaction(db, async (transaction: Transaction) => {
-        const roomDoc = await transaction.get(roomRef);
-        if (!roomDoc.exists()) return;
-
-        const data = roomDoc.data() as Room;
-        if (!data.gameState || data.status !== 'playing') return;
-
-        // Verify turn actually timed out (prevent race)
-        const elapsed = (Date.now() - data.gameState.turnStartedAt.toMillis()) / 1000;
-        if (elapsed < 59) return; // Not actually timed out yet
-
-        const turnOrder = data.gameState.turnOrder;
-        const currentIndex = turnOrder.indexOf(data.gameState.currentTurnPlayerId);
-        const nextIndex = (currentIndex + 1) % turnOrder.length;
-
-        transaction.update(roomRef, {
-          'gameState.currentTurnPlayerId': turnOrder[nextIndex],
-          'gameState.turnStartedAt': Timestamp.now(),
-          updatedAt: Timestamp.now()
-        });
-      });
-    } catch (e) {
-      // Transaction conflict is fine - another client handled it
+      const updated = await firstValueFrom(
+        this.http.post<Room>(
+          `/api/rooms/${encodeURIComponent(roomId)}/timeout`,
+          {},
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      this.applyRoomState(updated);
+      if (
+        this.activeRoomId === roomId &&
+        updated.status === 'playing' &&
+        updated.gameState?.turnStartedAt === expectedTurnStartedAt
+      ) {
+        this.nextTimeoutAttemptAt = Date.now() + 2_000;
+      }
+    } catch (err) {
+      if (
+        err instanceof HttpErrorResponse &&
+        (err.status === 404 || err.status === 401 || err.status === 403)
+      ) {
+        if (this.activeRoomId === roomId) {
+          this.cleanupActiveRoom();
+        }
+        return;
+      }
+      if (
+        this.activeRoomId === roomId &&
+        this.activeTimerTurnKey === expectedTurnKey
+      ) {
+        this.nextTimeoutAttemptAt = Date.now() + 2_000;
+      }
+      console.error('Error triggering turn timeout:', err);
+    } finally {
+      this.timeoutInFlight = false;
     }
   }
 
-  // === Stale Player Check ===
+  // === Heartbeat & Unload Cleanup ===
 
-  private startStaleCheck(): void {
-    if (this.staleCheckInterval) return; // Already running
-    this.staleCheckInterval = setInterval(() => this.checkStalePlayers(), 30000);
+  private startHeartbeat(roomId: string): void {
+    this.stopHeartbeat();
+    this.heartbeatInterval = setInterval(() => {
+      void this.sendHeartbeat(roomId);
+    }, HEARTBEAT_INTERVAL_MS);
   }
 
-  private stopStaleCheck(): void {
-    if (this.staleCheckInterval) {
-      clearInterval(this.staleCheckInterval);
-      this.staleCheckInterval = null;
+  private stopHeartbeat(): void {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
     }
   }
 
-  private async checkStalePlayers(): Promise<void> {
-    const room = this._currentRoom();
-    const uid = this.auth.getUserId();
-    if (!room || !uid) return;
-
-    // Only the creator checks for stale players
-    // If creator is stale, the player with lowest uid takes over
-    const isCreator = room.creatorId === uid;
-    const creatorAlive = room.players.some(p =>
-      p.uid === room.creatorId &&
-      (Date.now() - p.lastKeepAlive.toMillis()) < 120000
-    );
-
-    if (!isCreator && creatorAlive) return;
-    if (!isCreator) {
-      // Creator is stale - check if we're the lowest UID among remaining players
-      const alivePlayers = room.players
-        .filter(p => p.uid !== room.creatorId)
-        .sort((a, b) => a.uid.localeCompare(b.uid));
-      if (alivePlayers.length === 0 || alivePlayers[0].uid !== uid) return;
-    }
-
-    const now = Date.now();
-    const stalePlayers = room.players.filter(p =>
-      (now - p.lastKeepAlive.toMillis()) > 120000
-    );
-
-    if (stalePlayers.length === 0) return;
-
-    // If creator is stale, delete room
-    if (stalePlayers.some(p => p.uid === room.creatorId)) {
-      await deleteDoc(doc(this.roomsCollection, room.id));
+  private async sendHeartbeat(roomId: string): Promise<void> {
+    if (this.activeRoomId !== roomId) return;
+    const token = this.auth.getToken();
+    if (!token) {
+      this.cleanupActiveRoom();
       return;
     }
 
-    // Remove stale players
-    const roomRef = doc(this.roomsCollection, room.id);
     try {
-      await runTransaction(db, async (transaction: Transaction) => {
-        const roomDoc = await transaction.get(roomRef);
-        if (!roomDoc.exists()) return;
-
-        const data = roomDoc.data() as Room;
-        const staleUids = new Set(stalePlayers.map(p => p.uid));
-        const updatedPlayers = data.players.filter(p => !staleUids.has(p.uid));
-
-        const updates: any = {
-          players: updatedPlayers,
-          updatedAt: Timestamp.now()
-        };
-
-        // Update turn order and advance turn if needed
-        if (data.gameState && data.status === 'playing') {
-          const updatedTurnOrder = data.gameState.turnOrder.filter(id => !staleUids.has(id));
-          updates['gameState.turnOrder'] = updatedTurnOrder;
-
-          if (staleUids.has(data.gameState.currentTurnPlayerId) && updatedTurnOrder.length > 0) {
-            const oldIndex = data.gameState.turnOrder.indexOf(data.gameState.currentTurnPlayerId);
-            const nextIndex = oldIndex % updatedTurnOrder.length;
-            updates['gameState.currentTurnPlayerId'] = updatedTurnOrder[nextIndex];
-            updates['gameState.turnStartedAt'] = Timestamp.now();
-          }
-
-          // If only one player left, they win by default
-          if (updatedPlayers.length <= 1 && updatedPlayers.length > 0) {
-            updates.status = 'finished';
-            updates['gameState.winnerId'] = updatedPlayers[0].uid;
-            updates['gameState.winnerName'] = updatedPlayers[0].displayName;
+      const res = await firstValueFrom(
+        this.http.post<HeartbeatResponse>(
+          `/api/rooms/${encodeURIComponent(roomId)}/heartbeat`,
+          {},
+          { headers: this.buildHeaders(token) },
+        ),
+      );
+      if (res.deleted && this.activeRoomId === roomId) {
+        const wasSelfLeave = this.leavingSelf;
+        this.cleanupActiveRoom();
+        if (!wasSelfLeave) {
+          this._notification.set('The room has been closed by the host.');
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof HttpErrorResponse &&
+        (err.status === 404 || err.status === 401 || err.status === 403)
+      ) {
+        if (this.activeRoomId === roomId) {
+          const wasSelfLeave = this.leavingSelf;
+          this.cleanupActiveRoom();
+          if (!wasSelfLeave && err.status === 404) {
+            this._notification.set('The room has been closed by the host.');
           }
         }
-
-        transaction.update(roomRef, updates);
-      });
-    } catch (e) {
-      // Transaction conflict
-    }
-  }
-
-  // === Game Result Handling ===
-
-  private gameResultSaved = new Set<string>();
-
-  private async handleGameFinished(room: Room): Promise<void> {
-    if (!room.gameState?.winnerId) return;
-    const uid = this.auth.getUserId();
-    if (room.gameState.winnerId !== uid) return;
-
-    // Prevent duplicate saves
-    const key = `${room.id}-${room.gameState.history.length}`;
-    if (this.gameResultSaved.has(key)) return;
-    this.gameResultSaved.add(key);
-
-    try {
-      await this.firestoreService.saveRoomWin(
-        uid!,
-        this.auth.displayName(),
-        room.gameState.length,
-        room.gameState.history.filter(h => h.playerId === uid).length
-      );
-    } catch (e) {
-      console.error('Error saving room win:', e);
-      this.gameResultSaved.delete(key);
-    }
-  }
-
-  // === Utilities ===
-
-  private generateRandomNumber(length: number): string {
-    const digits: number[] = [];
-    while (digits.length < length) {
-      const d = Math.floor(Math.random() * 10);
-      if (!digits.includes(d)) {
-        digits.push(d);
+        return;
       }
+      console.error('Heartbeat error:', err);
     }
-    return digits.join('');
   }
 
-  private cleanup(): void {
-    this.unsubscribeFromRoomList();
-    this.unsubscribeFromRoom();
-    this.stopKeepAlive();
-    this.stopTimer();
-    this.stopStaleCheck();
+  private handleUnload = (): void => {
+    if (this.unloadSent) return;
+    const room = this._currentRoom();
+    const token = this.auth.getToken() ?? this.lastToken;
+    if (!room || !token) return;
+
+    this.unloadSent = true;
+    fetch(`/api/rooms/${encodeURIComponent(room.id)}/leave`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }).catch(() => {});
+  };
+
+  // === Helpers ===
+
+  private buildHeaders(token: string): HttpHeaders {
+    return new HttpHeaders({ Authorization: `Bearer ${token}` });
+  }
+
+  private extractErrorMessage(err: unknown, fallback: string): string {
+    if (err instanceof HttpErrorResponse) {
+      const msg = err.error?.message;
+      if (Array.isArray(msg) && msg.length > 0) {
+        return String(msg[0]);
+      }
+      if (typeof msg === 'string' && msg.trim()) {
+        return msg;
+      }
+      if (err.message) {
+        return err.message;
+      }
+    } else if (err instanceof Error && err.message) {
+      return err.message;
+    }
+    return fallback;
   }
 }

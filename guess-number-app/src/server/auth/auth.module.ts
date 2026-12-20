@@ -1,18 +1,29 @@
 import { Module } from '@nestjs/common';
-import { JwtModule } from '@nestjs/jwt';
+import { JwtModule, JwtModuleOptions } from '@nestjs/jwt';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { FirebaseAuthAdminService } from './firebase-auth-admin.service';
 import { JwtAuthGuard } from './jwt-auth.guard';
+
+export function createJwtModuleOptions(): JwtModuleOptions {
+  const secret = process.env['JWT_SECRET']?.trim();
+  if (!secret) {
+    throw new Error('JWT_SECRET environment variable is required');
+  }
+  return {
+    secret,
+    signOptions: { expiresIn: '7d' },
+  };
+}
 
 @Module({
   imports: [
-    JwtModule.register({
-      secret: process.env['JWT_SECRET'] || 'dev-secret',
-      signOptions: { expiresIn: '7d' },
+    JwtModule.registerAsync({
+      useFactory: createJwtModuleOptions,
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtAuthGuard],
-  exports: [AuthService, JwtModule, JwtAuthGuard],
+  providers: [AuthService, FirebaseAuthAdminService, JwtAuthGuard],
+  exports: [AuthService, FirebaseAuthAdminService, JwtModule, JwtAuthGuard],
 })
 export class AuthModule {}

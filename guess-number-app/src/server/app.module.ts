@@ -1,23 +1,19 @@
 import { Module } from '@nestjs/common';
-import { ServeStaticModule } from '@nestjs/serve-static';
-import { join } from 'path';
-import { RedisModule } from './redis/redis.module';
+import { FirestoreModule } from './firestore/firestore.module';
 import { AuthModule } from './auth/auth.module';
 import { PlayerModule } from './player/player.module';
 import { GameModule } from './game/game.module';
 import { RoomModule } from './room/room.module';
+import { HealthController } from './health.controller';
 
 @Module({
   imports: [
-    ServeStaticModule.forRoot({
-      rootPath: join(__dirname, '..', 'public'),
-      exclude: ['/api/{*path}'],
-    }),
-    RedisModule,
+    FirestoreModule,
     AuthModule,
     PlayerModule,
     GameModule,
     RoomModule,
   ],
+  controllers: [HealthController],
 })
 export class AppModule {}

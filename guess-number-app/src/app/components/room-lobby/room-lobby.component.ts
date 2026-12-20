@@ -1,6 +1,6 @@
 import { Component, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { RoomWsService } from '../../services/room-ws.service';
+import { RoomService } from '../../services/room.service';
 
 @Component({
     selector: 'app-room-lobby',
@@ -73,12 +73,12 @@ import { RoomWsService } from '../../services/room-ws.service';
   `
 })
 export class RoomLobbyComponent {
-  roomService = inject(RoomWsService);
+  roomService = inject(RoomService);
   selectedLength = signal(4);
 
   emptySlots(): number[] {
     const playerCount = this.roomService.currentRoom()?.players.length || 0;
-    return Array(3 - playerCount).fill(0);
+    return Array(Math.max(0, 3 - playerCount)).fill(0);
   }
 
   startGame() {

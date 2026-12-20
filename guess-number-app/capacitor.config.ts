@@ -5,13 +5,13 @@ const config: CapacitorConfig = {
   appName: 'guessnumber',
   webDir: 'dist/guess-number-app/browser',
   server: {
-    url: 'https://guessnumber.flamebots.org',
+    url: 'https://guessnumber.sparkservos.org',
     cleartext: false
   },
   plugins: {
     GoogleAuth: {
       scopes: ['profile', 'email'],
-      serverClientId: '579215986794-raiafh5g06p6tq07l9rn2nbpio42q6ob.apps.googleusercontent.com',
+      serverClientId: '684202897324-db9gb6rpbhabmegjf9l96l70rq5cf7h5.apps.googleusercontent.com',
       forceCodeForRefreshToken: false
     }
   }

@@ -6,16 +6,22 @@
 # Node
 /node_modules
 
+# Mobile native builds
+/android
+/ios
+
 # IDE
 .idea/
 .vscode/
 
 # Misc
-/.angular/cache
+/.angular
 /coverage
+.git
+*.log
+.env
+.env.*
 
 # System files
 .DS_Store
 Thumbs.db
-
-# Note: src/environments/ is NOT ignored here — it's generated at deploy time

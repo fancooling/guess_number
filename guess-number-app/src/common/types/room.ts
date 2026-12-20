@@ -3,6 +3,7 @@ export type RoomStatus = 'waiting' | 'playing' | 'finished';
 export interface RoomPlayer {
   uid: string;
   displayName: string;
+  lastSeen: number;
 }
 
 export interface RoomGuessResult {
@@ -19,14 +20,10 @@ export interface RoomGameState {
   currentTurnPlayerId: string;
   turnOrder: string[];
   turnStartedAt: number;
+  turnExpiresAt: number;
   history: RoomGuessResult[];
   winnerId?: string;
   winnerName?: string;
-}
-
-// Internal server-side state (includes targetNumber)
-export interface RoomGameStateInternal extends RoomGameState {
-  targetNumber: string;
 }
 
 export interface Room {
@@ -41,7 +38,6 @@ export interface Room {
   updatedAt: number;
 }
 
-// Server-side room with targetNumber
-export interface RoomInternal extends Omit<Room, 'gameState'> {
-  gameState?: RoomGameStateInternal;
+export interface RoomSecret {
+  targetNumber: string;
 }
